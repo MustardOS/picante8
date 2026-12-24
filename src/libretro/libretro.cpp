@@ -9,6 +9,7 @@
 #include "io/cart.h"
 #include "vm/machine.h"
 #include "vm/input.h"
+#include "vm/menu.h"
 
 #include <stdio.h>
 #include <cstring>
@@ -28,7 +29,7 @@ constexpr int SAMPLES_PER_FRAME = SAMPLE_RATE / 60;
 constexpr int SOUND_CHANNELS = 2;
 
 r8::Machine *machine;
-r8::io::Loader loader;
+r8::Menu menu;
 
 r8::input::InputManager input;
 template <typename pixel_t>
@@ -47,46 +48,63 @@ public:
     }
   }
 
+  bool changed(r8::Memory& memory) {
+    const uint8_t* ram = memory.base();
+    const uint8_t* screen = reinterpret_cast<const uint8_t*>(memory.displayData());
+    if (drawn && !std::memcmp(screen, seen, sizeof(seen)) && !std::memcmp(ram + PALETTES, palettes, sizeof(palettes)) && ram[0x5f2c] == mode)
+      return false;
+    std::memcpy(seen, screen, sizeof(seen));
+    std::memcpy(palettes, ram + PALETTES, sizeof(palettes));
+    mode = ram[0x5f2c];
+    drawn = true;
+    return true;
+  }
+
+  void forget() { drawn = false; }
+
   /* 0x5f2c: 1 to 3 stretch the left or top half, 5 to 7 mirror it, 129 to 131 flip, 133 to 135 rotate by 90, 180 and 270 */
-  void draw(const r8::gfx::color_byte_t *data, r8::Memory& memory, uint8_t mode) {
+  void draw(r8::Memory& memory) {
     auto pointer = buffer;
+    const auto* data = memory.displayData();
+
+    if (mode == 0 && memory.base()[0x5f5f] == 0) {
+      pixel_t colours[16], pairs[256][2];
+      lineColours(memory, 0, colours);
+      for (int pair = 0; pair < 256; ++pair) {
+        pairs[pair][0] = colours[pair & 0x0f];
+        pairs[pair][1] = colours[pair >> 4];
+      }
+      const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+      for (size_t i = 0; i < r8::gfx::BYTES_PER_SCREEN; ++i)
+        std::memcpy(pointer + i * 2, pairs[bytes[i]], sizeof(pairs[0]));
+      return;
+    }
+
     pixel_t colours[128][16];
     for (int y = 0; y < 128; ++y)
       lineColours(memory, y, colours[y]);
 
-    if (mode != 0) {
-      for (int y = 0; y < 128; ++y) {
-        for (int x = 0; x < 128; ++x) {
-          int sx = x, sy = y;
-          switch (mode) {
-          case 1: sx = x / 2; break;
-          case 2: sy = y / 2; break;
-          case 3: sx = x / 2; sy = y / 2; break;
-          case 5: sx = x < 64 ? x : 127 - x; break;
-          case 6: sy = y < 64 ? y : 127 - y; break;
-          case 7: sx = x < 64 ? x : 127 - x; sy = y < 64 ? y : 127 - y; break;
-          case 129: sx = 127 - x; break;
-          case 130: sy = 127 - y; break;
-          case 131: sx = 127 - x; sy = 127 - y; break;
-          case 133: sx = y; sy = 127 - x; break;
-          case 134: sx = 127 - x; sy = 127 - y; break;
-          case 135: sx = 127 - y; sy = x; break;
-          default: break;
-          }
-          const r8::gfx::color_byte_t* pixels = data + sy * 64 + sx / 2;
-          *pointer++ = colours[sy][(sx & 1) ? pixels->high() : pixels->low()];
+    for (int y = 0; y < 128; ++y) {
+      for (int x = 0; x < 128; ++x) {
+        int sx = x, sy = y;
+        switch (mode) {
+        case 1: sx = x / 2; break;
+        case 2: sy = y / 2; break;
+        case 3: sx = x / 2; sy = y / 2; break;
+        case 5: sx = x < 64 ? x : 127 - x; break;
+        case 6: sy = y < 64 ? y : 127 - y; break;
+        case 7: sx = x < 64 ? x : 127 - x; sy = y < 64 ? y : 127 - y; break;
+        case 129: sx = 127 - x; break;
+        case 130: sy = 127 - y; break;
+        case 131: sx = 127 - x; sy = 127 - y; break;
+        case 133: sx = y; sy = 127 - x; break;
+        case 134: sx = 127 - x; sy = 127 - y; break;
+        case 135: sx = 127 - y; sy = x; break;
+        default: break;
         }
+        const r8::gfx::color_byte_t* pixels = data + sy * 64 + sx / 2;
+        *pointer++ = colours[sy][(sx & 1) ? pixels->high() : pixels->low()];
       }
-      return;
-    }
-
-    for (size_t i = 0; i < r8::gfx::BYTES_PER_SCREEN; ++i) {
-      const r8::gfx::color_byte_t* pixels = data + i;
-      const pixel_t* line = colours[i / 64];
-
-      *(pointer) = line[pixels->low()];
-      *((pointer)+1) = line[pixels->high()];
-      (pointer) += 2;
     }
   }
 
@@ -107,6 +125,12 @@ public:
       }
     return overlay;
   }
+
+  const pixel_t *getBufferWithMenu(const uint8_t* picture) {
+    for (size_t i = 0; i < r8::gfx::SCREEN_WIDTH * r8::gfx::SCREEN_HEIGHT; ++i)
+      overlay[i] = picture[i] == 0xff ? buffer[i] : pixel_t(colorTable.get(picture[i]));
+    return overlay;
+  }
 protected:
   Screen(): buffer(new pixel_t[r8::gfx::SCREEN_WIDTH * r8::gfx::SCREEN_HEIGHT]), overlay(new pixel_t[r8::gfx::SCREEN_WIDTH * r8::gfx::SCREEN_HEIGHT]) {
   }
@@ -114,8 +138,13 @@ protected:
 protected:
   r8::gfx::ColorTable colorTable;
 private:
+  static constexpr size_t PALETTES = 0x5f00;
   pixel_t *buffer;
   pixel_t *overlay;
+  uint8_t seen[r8::gfx::BYTES_PER_SCREEN];
+  uint8_t palettes[0x80];
+  uint8_t mode = 0;
+  bool drawn = false;
 };
 
 struct Screen32 : Screen<uint32_t> {
@@ -175,6 +204,7 @@ struct RetroArchEnv
   uint16_t buttonState;
   bool buttonStates[retro8::PLAYER_COUNT][retro8::BUTTON_COUNT] = {};
   bool isRGB32;
+  bool canRepeat = false;
 };
 
 RetroArchEnv env;
@@ -618,6 +648,7 @@ static struct retro_input_descriptor input_desc[] = {
     { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,    "Up" },
     { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,     "O" },
     { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,     "X" },
+    { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Pause Menu" },
     { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,  "Left" },
     { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,  "Down" },
     { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right" },
@@ -648,6 +679,113 @@ static struct retro_input_descriptor input_desc[] = {
 };
 
 
+static void release()
+{
+  delete screen16;
+  delete screen32;
+  screen16 = nullptr;
+  screen32 = nullptr;
+  delete machine;
+  machine = nullptr;
+}
+
+static void changedCart()
+{
+  input.setMachine(machine);
+  input.reset();
+  std::memset(env.buttonStates, 0, sizeof(env.buttonStates));
+  menu.close();
+}
+
+static void showError()
+{
+  static std::string text;
+  if (lua::cartError.empty())
+    return;
+  text = "Cart error: " + lua::cartError;
+  lua::cartError.clear();
+  retro_message message = { text.c_str(), 300 };
+  env.retro_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+}
+
+template<typename pixel_t> static void show(const pixel_t* picture)
+{
+  env.video(picture, r8::gfx::SCREEN_WIDTH, r8::gfx::SCREEN_HEIGHT, r8::gfx::SCREEN_WIDTH * sizeof(pixel_t));
+}
+
+static void playSilence()
+{
+  std::memset(audioBuffer, 0, sizeof(audioBuffer[0]) * 2 * SAMPLES_PER_FRAME);
+  env.audioBatch(audioBuffer, SAMPLES_PER_FRAME);
+}
+
+static void playSound(float from, float to)
+{
+#if SOUND_ENABLED
+  int16_t* mono = audioBuffer;
+  int16_t* stereo = audioBuffer + SAMPLES_PER_FRAME;
+  machine->sound().renderSounds(mono, SAMPLES_PER_FRAME);
+  if (from != 1.0f || to != 1.0f)
+    for (int i = 0; i < SAMPLES_PER_FRAME; ++i)
+      mono[i] = int16_t(mono[i] * (from + (to - from) * i / SAMPLES_PER_FRAME));
+  for (int i = 0; i < SAMPLES_PER_FRAME; ++i)
+    stereo[2 * i] = stereo[2 * i + 1] = mono[i];
+  env.audioBatch(stereo, SAMPLES_PER_FRAME);
+#else
+  playSilence();
+#endif
+}
+
+namespace pause
+{
+  uint16_t held = 0;
+  uint16_t waiting = 0;
+  uint16_t repeat = 0;
+  bool asked = false;
+  bool redraw = false;
+
+  constexpr unsigned MAPPING[] = {
+    RETRO_DEVICE_ID_JOYPAD_LEFT, RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_DOWN,
+    RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_START
+  };
+
+  uint16_t buttons()
+  {
+    uint16_t down = 0;
+    for (unsigned i = 0; i < 7; ++i)
+      if (env.inputState(0, RETRO_DEVICE_JOYPAD, 0, MAPPING[i]))
+        down |= uint16_t(1 << i);
+    return down;
+  }
+
+  uint8_t pressed()
+  {
+    const uint16_t down = buttons();
+    uint16_t fresh = down & ~held;
+    const uint16_t moving = down & (r8::Menu::BUTTON_UP | r8::Menu::BUTTON_DOWN);
+    repeat = moving && moving == (held & (r8::Menu::BUTTON_UP | r8::Menu::BUTTON_DOWN)) ? repeat + 1 : 0;
+    if (repeat >= 24 && repeat % 6 == 0)
+      fresh |= moving;
+    held = down;
+    return uint8_t(fresh);
+  }
+
+  void open()
+  {
+    menu.open();
+    held = buttons();
+    repeat = 0;
+    asked = false;
+    redraw = true;
+  }
+
+  void close()
+  {
+    menu.close();
+    waiting = buttons();
+  }
+}
+
 extern "C"
 {
   unsigned retro_api_version()
@@ -657,14 +795,13 @@ extern "C"
 
   void retro_init()
   {
-    audioBuffer = new int16_t[SAMPLE_RATE * 2];
-    env.logger(retro_log_level::RETRO_LOG_INFO, "Initializing audio buffer of %d bytes\n", sizeof(int16_t) * SAMPLE_RATE * 2);
+    audioBuffer = new int16_t[SAMPLES_PER_FRAME * 3];
   }
 
   void retro_deinit()
   {
     delete[] audioBuffer;
-    //TODO: release all structures bound to Lua etc
+    audioBuffer = nullptr;
   }
 
   void retro_get_system_info(retro_system_info* info)
@@ -765,10 +902,9 @@ extern "C"
   bool retro_load_game_special(unsigned game_type, const struct retro_game_info *info, size_t num_info) { return false; }
   bool retro_load_game(const retro_game_info* info)
   {
-    machine = new r8::Machine();
-    machine->font().load();
-    machine->code().loadAPI();
-    input.setMachine(machine);
+    if (!info || !info->data)
+      return false;
+
     mouse::reset();
     mouse::readOptions();
     keyboard::readOptions();
@@ -781,113 +917,38 @@ extern "C"
       mkdir(lua::cartdataDirectory.c_str(), 0755);
     }
 
-    if (info && info->data)
-    {
-      input.reset();
-      std::memset(env.buttonStates, 0, sizeof(env.buttonStates));
+    bool repeats = false;
+    env.canRepeat = env.retro_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &repeats) && repeats;
+    env.frameCounter = 0;
 
-      const char* bdata = static_cast<const char*>(info->data);
-
-      /* other carts that load(), reload() and #include name come from the same folder */
-      r8::io::cartDirectory.clear();
-      lua::cartParam.clear();
-      lua::cartBreadcrumb.clear();
-      lua::pendingCart.clear();
-      if (info->path)
-      {
-        const std::string path(info->path);
-        const size_t slash = path.find_last_of('/');
-        if (slash != std::string::npos)
-          r8::io::cartDirectory = path.substr(0, slash);
-      }
-
-      env.logger(RETRO_LOG_INFO, "[Picante8] Loading %s\n", info->path);
-
-
-      if (std::memcmp(bdata, "\x89PNG", 4) == 0)
-      {
-        env.logger(RETRO_LOG_INFO, "[Picante8] Game is in PNG format, decoding it.\n");
-
-        std::vector<uint8_t> out;
-        unsigned long width, height;
-        int result = Platform::loadPNG(out, width, height, (uint8_t*)bdata, info->size, true);
-        if (result != 0)
-        {
-          env.logger(RETRO_LOG_ERROR, "[Picante8] The cartridge image could not be decoded\n");
-          return false;
-        }
-        r8::io::Stegano stegano;
-        uint32_t *buf = new uint32_t[out.size() / 4];
-        for (int i = 0; i < out.size() / 4; i++) {
-          buf[i] = out[4 * i] | (out[4 * i + 1] << 8) | (out[4 * i + 2] << 16) | (out[4 * i + 3] << 24);
-        }
-        r8::io::PngData pngData = { buf, NULL, out.size() / 4 };
-        const bool loaded = stegano.load(pngData, *machine);
-        delete[] buf;
-        if (!loaded)
-        {
-          env.logger(RETRO_LOG_ERROR, "[Picante8] The cartridge code is damaged or could not be compiled\n");
-          return false;
-        }
-      }
-      else
-      {
-        //TODO: not efficient since it's copied and it's not checking for '\0'
-        std::string raw(bdata, info->size);
-        if (!loader.loadRaw(raw, *machine))
-        {
-          env.logger(RETRO_LOG_ERROR, "[Picante8] The cartridge code could not be compiled\n");
-          return false;
-        }
-      }
-
-
-      if (machine->code().hasInit())
-      {
-        //_initFuture = std::async(std::launch::async, []() {
-        LIBRETRO_LOG("[Picante8] Cartridge has _init() function, calling it.");
-          machine->code().init();
-          LIBRETRO_LOG("[Picante8] _init() function completed execution.");
-        //});
-      }
-
-#if SOUND_ENABLED
-      machine->sound().init();
-#endif
-
-      env.frameCounter = 0;
-
-      screen16 = NULL;
-      screen32 = NULL;
 #ifdef USE_RGB565
-      if (!tryScreen16() && !tryScreen32())
+    if (!tryScreen16() && !tryScreen32())
 #else
-      if (!tryScreen32() && !tryScreen16())
+    if (!tryScreen32() && !tryScreen16())
 #endif
-	{
-	  env.logger(retro_log_level::RETRO_LOG_ERROR, "Couldn't find compatible pixel format\n");
-	  return false;
-	}
-
-      return true;
+    {
+      env.logger(retro_log_level::RETRO_LOG_ERROR, "[Picante8] The frontend has no pixel format this core can use\n");
+      return false;
     }
 
-    return false;
+    const std::string path = info->path ? info->path : "";
+    env.logger(RETRO_LOG_INFO, "[Picante8] Loading %s\n", path.c_str());
+    if (!r8::io::startCart(machine, path, static_cast<const uint8_t*>(info->data), info->size))
+    {
+      env.logger(RETRO_LOG_ERROR, "[Picante8] The cartridge is damaged or its code could not be compiled\n");
+      release();
+      return false;
+    }
+
+    changedCart();
+    return true;
   }
 
   void retro_unload_game(void)
   {
     if (machine)
       lua::cartdataFlush();
-
-    /* TODO */
-    if (screen16)
-      delete screen16;
-    if (screen32)
-      delete screen32;
-    screen16 = NULL;
-    screen32 = NULL;
-    delete machine;
+    release();
   }
 
   void retro_run()
@@ -903,25 +964,69 @@ extern "C"
     mouse::update();
     keyboard::update();
 
-    const static int16_t mapping[retro8::BUTTON_COUNT] = {
-      RETRO_DEVICE_ID_JOYPAD_LEFT,
-      RETRO_DEVICE_ID_JOYPAD_RIGHT,
-      RETRO_DEVICE_ID_JOYPAD_UP,
-      RETRO_DEVICE_ID_JOYPAD_DOWN,
-      RETRO_DEVICE_ID_JOYPAD_A,
-      RETRO_DEVICE_ID_JOYPAD_B,
-    };
+    if (menu.isOpen())
+    {
+      const uint8_t pressed = pause::pressed();
+      if (pressed)
+      {
+        pause::redraw = true;
+        menu.press(*machine, pressed);
+        lua::cartdataFlush();
+        showError();
+      }
+
+      if (lua::request != lua::Request::NONE)
+      {
+        if (r8::io::switchCart(machine))
+          changedCart();
+        menu.close();
+      }
+
+      if (menu.isOpen())
+      {
+        if (pause::redraw || !env.canRepeat)
+        {
+          static uint8_t picture[r8::gfx::SCREEN_WIDTH * r8::gfx::SCREEN_HEIGHT];
+          std::memset(picture, 0xff, sizeof(picture));
+          menu.draw(*machine, picture);
+          if (env.isRGB32)
+            show(screen32->getBufferWithMenu(picture));
+          else
+            show(screen16->getBufferWithMenu(picture));
+          pause::redraw = false;
+        }
+        else
+          env.video(nullptr, r8::gfx::SCREEN_WIDTH, r8::gfx::SCREEN_HEIGHT, 0);
+        playSilence();
+        return;
+      }
+      pause::close();
+      pause::redraw = true;
+    }
+
+    const uint16_t down = pause::buttons();
+    pause::waiting &= down;
+
     for (unsigned player = 0; player < retro8::PLAYER_COUNT; ++player)
       for (unsigned button = 0; button < retro8::BUTTON_COUNT; ++button)
       {
         /* while the hold button turns the d-pad into the cursor, the d-pad and O and X stop reaching the cart */
-        bool pressed = env.inputState(player, RETRO_DEVICE_JOYPAD, 0, mapping[button]) && !(player == 0 && mouse::holding());
+        bool pressed = env.inputState(player, RETRO_DEVICE_JOYPAD, 0, pause::MAPPING[button]) &&
+          !(player == 0 && (mouse::holding() || (pause::waiting >> button & 1)));
         if (player == 0 && mouse::pressesButton(button))
           pressed = true;
         if (env.buttonStates[player][button] != pressed)
           input.manageKey(player, button, pressed);
         env.buttonStates[player][button] = pressed;
       }
+
+    const bool start = (down & ~pause::waiting) & r8::Menu::BUTTON_START;
+    if (start && !(pause::held & r8::Menu::BUTTON_START))
+      pause::asked = true;
+    pause::held = down;
+    machine->state().buttons[0].set(r8::button_t::PAUSE, start);
+
+    bool fresh = false;
 
     /* if code is at 60fps or every 2 frames (30fps) */
     if (machine->code().require60fps() || env.frameCounter % 2 == 0)
@@ -931,51 +1036,57 @@ extern "C"
       machine->code().frame();
       mouse::consumed();
       lua::cartdataFlush();
+      showError();
 
-      if (!lua::pendingCart.empty() && r8::io::switchCart(machine))
-        input.setMachine(machine);
+      if (lua::request == lua::Request::PAUSE)
+      {
+        lua::request = lua::Request::NONE;
+        pause::open();
+      }
+      else if (lua::request != lua::Request::NONE)
+      {
+        if (r8::io::switchCart(machine))
+          changedCart();
+      }
+      else if (pause::asked)
+      {
+        uint8_t& suppressed = machine->memory().base()[0x5f30];
+        if (suppressed != 1)
+          pause::open();
+        suppressed = 0;
+      }
+      pause::asked = false;
 
-      /* rasterize screen memory to ARGB framebuffer */
-      auto* data = machine->memory().displayData();
-
-      const uint8_t mode = machine->memory().base()[0x5f2c];
-      if (env.isRGB32)
-	screen32->draw(data, machine->memory(), mode);
-      else
-	screen16->draw(data, machine->memory(), mode);
+      if (env.isRGB32 ? screen32->changed(machine->memory()) : screen16->changed(machine->memory()))
+      {
+        if (env.isRGB32)
+          screen32->draw(machine->memory());
+        else
+          screen16->draw(machine->memory());
+        fresh = true;
+      }
     }
 
     const bool arrow = mouse::drawCursor();
     const int ax = int(mouse::cursor.x), ay = int(mouse::cursor.y);
-    if (env.isRGB32)
-      env.video(arrow ? screen32->getBufferWithCursor(ax, ay) : screen32->getBuffer(), r8::gfx::SCREEN_WIDTH, r8::gfx::SCREEN_HEIGHT, r8::gfx::SCREEN_WIDTH * sizeof(uint32_t));
+    if (!fresh && !arrow && !pause::redraw && env.canRepeat && env.frameCounter > 0)
+      env.video(nullptr, r8::gfx::SCREEN_WIDTH, r8::gfx::SCREEN_HEIGHT, 0);
+    else if (env.isRGB32)
+      show(arrow ? screen32->getBufferWithCursor(ax, ay) : screen32->getBuffer());
     else
-      env.video(arrow ? screen16->getBufferWithCursor(ax, ay) : screen16->getBuffer(), r8::gfx::SCREEN_WIDTH, r8::gfx::SCREEN_HEIGHT, r8::gfx::SCREEN_WIDTH * sizeof(uint16_t));
+      show(arrow ? screen16->getBufferWithCursor(ax, ay) : screen16->getBuffer());
+
+    const bool opening = menu.isOpen(), closing = pause::redraw && !opening;
+    pause::redraw = opening || arrow;
     ++env.frameCounter;
 
-#if SOUND_ENABLED
-    machine->sound().renderSounds(audioBuffer, SAMPLES_PER_FRAME);
-    
-    /* duplicate channels */
-    auto* audioBuffer2 = audioBuffer + SAMPLE_RATE;
-    for (size_t i = 0; i < SAMPLES_PER_FRAME; ++i)
-    {
-      audioBuffer2[2*i] = audioBuffer[i];
-      audioBuffer2[2*i + 1] = audioBuffer[i];
-    }
-    
-    env.audioBatch(audioBuffer2, SAMPLES_PER_FRAME);
-#else
-    memset(audioBuffer, 0, sizeof(audioBuffer[0]) * 2 * SAMPLES_PER_FRAME);
-    env.audioBatch(audioBuffer, SAMPLES_PER_FRAME);
-#endif
-
+    playSound(closing ? 0.0f : 1.0f, opening ? 0.0f : 1.0f);
     input.tick();
-
   }
 
   void retro_reset()
   {
-
+    if (machine && r8::io::resetCart(machine))
+      changedCart();
   }
 }

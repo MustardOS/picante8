@@ -6,8 +6,8 @@
 #include "sound.h"
 #include "lua_bridge.h"
 
+#include <algorithm>
 #include <array>
-#include <random>
 #include <cstring>
 
 namespace retro8
@@ -28,6 +28,7 @@ namespace retro8
     static constexpr address_t CAMERA = 0x5f28;
     static constexpr address_t FILL_PATTERN = 0x5f31;
     static constexpr address_t DRAW_FLAGS = 0x5f36;
+    static constexpr address_t RANDOM = 0x5f44;
     static constexpr address_t GFX_MAPPING = 0x5f54;
     static constexpr address_t SCREEN_MAPPING = 0x5f55;
     static constexpr address_t MAP_MAPPING = 0x5f56;
@@ -63,12 +64,60 @@ namespace retro8
     {
       memset(memory, 0, MEMORY_SIZE);
       memset(_backup, 0, sizeof(_backup));
-      paletteAt(gfx::DRAW_PALETTE_INDEX)->reset();
-      paletteAt(gfx::SCREEN_PALETTE_INDEX)->resetScreen();
+      seed(0);
+      resetDrawing();
+    }
+
+    void resetDrawing()
+    {
+      memset(memory + 0x5f28, 0, address::RANDOM - 0x5f28);
+      memset(memory + address::RANDOM + 8, 0, 0x5f80 - address::RANDOM - 8);
+      memset(memory + 0x5f10, 0, 0x10);
+      resetPalettes();
       clipRect()->reset();
-      cursor()->reset();
+      penColor()->value = 6;
       resetMapping();
       memory[0x5f5e] = 0xff;
+    }
+
+    void resetPalettes()
+    {
+      paletteAt(gfx::DRAW_PALETTE_INDEX)->reset();
+      paletteAt(gfx::SCREEN_PALETTE_INDEX)->resetScreen();
+      resetSecondary();
+    }
+
+    void resetSecondary()
+    {
+      static constexpr uint8_t PAIRS[16] = {
+        0x00, 0x01, 0x12, 0x13, 0x24, 0x15, 0xd6, 0x67, 0x48, 0x49, 0x9a, 0x3b, 0xdc, 0x5d, 0x8e, 0xef
+      };
+      std::memcpy(memory + 0x5f60, PAIRS, sizeof(PAIRS));
+    }
+
+    void seed(uint32_t value)
+    {
+      value &= 0x7fffffff;
+      uint32_t state[2] = { 0, value ? value : 0xdeadbeef };
+      state[0] = state[1] ^ 0xbead29ba;
+      std::memcpy(memory + address::RANDOM, state, sizeof(state));
+      for (int i = 0; i < 32; ++i)
+        random();
+    }
+
+    uint32_t random()
+    {
+      uint32_t state[2];
+      std::memcpy(state, memory + address::RANDOM, sizeof(state));
+      state[0] = ((state[0] >> 16) | (state[0] << 16)) + state[1];
+      state[1] += state[0];
+      std::memcpy(memory + address::RANDOM, state, sizeof(state));
+      return state[0];
+    }
+
+    bool randomIsStuck() const
+    {
+      return std::all_of(memory + address::RANDOM, memory + address::RANDOM + 8, [](uint8_t value) { return value == 0; });
     }
 
     /* 0x5f54 picks the sprite sheet, 0x5f55 the screen that drawing goes to, and 0x5f56 and 0x5f57 the map and its width */

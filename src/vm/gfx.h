@@ -14,9 +14,6 @@ namespace retro8
     static constexpr size_t SPRITE_WIDTH = 8;
     static constexpr size_t SPRITE_HEIGHT = 8;
 
-    static constexpr size_t GLYPH_WIDTH = 4;
-    static constexpr size_t GLYPH_HEIGHT = 6;
-
     static constexpr size_t SPRITE_BYTES_PER_SPRITE_ROW = SPRITE_WIDTH / PIXEL_TO_BYTE_RATIO;
     static constexpr size_t PALETTE_SIZE = 16;
 
@@ -34,9 +31,6 @@ namespace retro8
     static constexpr size_t SPRITE_SHEET_PITCH = SPRITE_SHEET_WIDTH / PIXEL_TO_BYTE_RATIO;
     static constexpr size_t SPRITE_SHEET_HEIGHT = 128;
     static constexpr size_t SPRITE_COUNT = (SPRITE_SHEET_WIDTH * SPRITE_SHEET_HEIGHT) / (SPRITE_WIDTH * SPRITE_HEIGHT);
-
-    static constexpr size_t FONT_GLYPHS_COLUMNS = 16;
-    static constexpr size_t FONT_GLYPHS_ROWS = 10;
 
     static constexpr size_t DRAW_PALETTE_INDEX = 0;
     static constexpr size_t SCREEN_PALETTE_INDEX = 1;
@@ -172,7 +166,7 @@ namespace retro8
       color_t get(color_t i) const { return color_t(colors[i] & 0x0F); }
       /* a screen palette entry with bit 7 set shows a secret colour, found at 16 to 31 of the colour table */
       uint8_t screen(color_t i) const { return (colors[i] & 0x0F) | ((colors[i] & 0x80) >> 3); }
-      void setScreen(color_t i, uint8_t value) { colors[i] = value & 0x8F; }
+      void setScreen(color_t i, uint8_t value) { colors[i] = value; }
       uint8_t raw(color_t i) const { return colors[i]; }
       void set(color_t i, color_t color) { colors[i] = color | (colors[i] & 0x10); }
       color_t operator[](color_t i) { return get(i); }
@@ -217,21 +211,6 @@ namespace retro8
       void set(int16_t x, int16_t y) { _x = x; _y = y; }
 #endif
 
-    };
-
-    class Font
-    {
-      sequential_sprite_t glyphs[FONT_GLYPHS_ROWS*FONT_GLYPHS_COLUMNS];
-
-    public:
-      Font() { }
-      inline const sequential_sprite_t* glyph(char c) const { return (unsigned) c < 128 ? &glyphs[(unsigned) c] : nullptr; }
-      inline const sequential_sprite_t* specialGlyph(size_t i) const { return &glyphs[128+i]; }
-
-      void load();
-
-      /* this assumes a 1 byte per pixel bmp */
-      void load(const uint8_t* data);
     };
 
   };

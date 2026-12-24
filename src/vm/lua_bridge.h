@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 struct lua_State;
 
@@ -12,12 +13,18 @@ namespace lua
   extern std::string cartdataDirectory;
   void cartdataFlush();
 
-  /* load() leaves the cart it asked for here, and the host switches to it once the frame has ended */
+  enum class Request { NONE, LOAD, RESET, BACK, PAUSE };
+  extern Request request;
   extern std::string pendingCart;
   extern std::string pendingParam;
+  extern std::string pendingBreadcrumb;
   /* the parameter string and breadcrumb the running cart was loaded with, for stat(6) and stat(100) */
   extern std::string cartParam;
   extern std::string cartBreadcrumb;
+
+  extern std::string cartError;
+
+  extern int tlineBits;
 
   class Code
   {
@@ -45,17 +52,19 @@ namespace lua
     double _time;
     double _frameStart;
     int _waitFrames;
+    bool _stopped;
 
   public:
     int _fps;
 
     Code() : L(nullptr), _thread(nullptr), _threadRef(0), _suspended(false), _phase(PHASE_TOP),
-      _init(nullptr), _update(nullptr), _update60(nullptr), _draw(nullptr), _time(0.0), _frameStart(0.0), _waitFrames(0), _fps(0) { }
+      _init(nullptr), _update(nullptr), _update60(nullptr), _draw(nullptr), _time(1.0 / 30.0), _frameStart(0.0), _waitFrames(0), _stopped(false), _fps(0) { }
     ~Code();
 
     void loadAPI();
 
 
+    std::string _lastError;
     void printError(const char* where);
     void lookupCallbacks();
     void start(Phase phase);
@@ -64,6 +73,11 @@ namespace lua
     bool suspended() const { return _suspended; }
     double time() const { return _time; }
     void waitFrames(int frames) { _waitFrames = frames; }
+    void stop() { _stopped = true; }
+
+    struct MenuItem { int index; std::string label; };
+    std::vector<MenuItem> menuItems();
+    bool chooseMenuItem(int index, int buttons);
     double cpuLoad() const;
     lua_State* cartThread() const { return _thread; }
     lua_State* mainState() const { return L; }

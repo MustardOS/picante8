@@ -73,6 +73,7 @@ static void dump_frame(const char *dir, int frame) {
 
 static void on_alarm(int) {
     trace_now = 1;
+    if (machine && machine->code().cartThread()) lua_sethook(machine->code().cartThread(), trace_hook, LUA_MASKCOUNT, 1000);
 }
 
 int main(int argc, char **argv) {
@@ -87,31 +88,12 @@ int main(int argc, char **argv) {
         r8::io::cartDirectory = slash == std::string::npos ? "." : path.substr(0, slash);
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    machine = new r8::Machine();
-    machine->font().load();
-    machine->code().loadAPI();
     if (getenv("P8_SAVE_DIR")) lua::cartdataDirectory = getenv("P8_SAVE_DIR");
-    if (getenv("P8_TRACE_AFTER")) lua_sethook(machine->code().mainState(), trace_hook, LUA_MASKCOUNT, 1000);
     int frames = argc > 2 ? atoi(argv[2]) : 0;
-    if (data.size() > 4 && std::memcmp(data.data(), "\x89PNG", 4) == 0) {
-        std::vector<uint8_t> out;
-        unsigned long w, h;
-        if (Platform::loadPNG(out, w, h, data.data(), data.size(), true) != 0) { printf("PNGFAIL\n"); return 2; }
-        uint32_t *buf = new uint32_t[out.size() / 4];
-        for (size_t i = 0; i < out.size() / 4; i++)
-            buf[i] = out[4 * i] | (out[4 * i + 1] << 8) | (out[4 * i + 2] << 16) | (out[4 * i + 3] << 24);
-        r8::io::PngData png = {buf, NULL, out.size() / 4};
-        r8::io::Stegano s;
-        if (!s.load(png, *machine)) { printf("Error on load\nunreadable or uncompilable cart\n"); return 3; }
-    } else {
-        std::string raw((const char *) data.data(), data.size());
-        r8::io::Loader l;
-        if (!l.loadRaw(raw, *machine)) { printf("Error on load\nuncompilable cart\n"); return 3; }
-    }
+    if (!r8::io::startCart(machine, argv[1], data.data(), data.size())) { printf("Error on load\nunreadable or uncompilable cart\n"); return 3; }
     if (frames > 0) {
         if (getenv("P8_PROFILE") && machine->code().cartThread())
             lua_sethook(machine->code().cartThread(), profile_hook, LUA_MASKCOUNT, 1000);
-        if (machine->code().hasInit()) machine->code().init();
         const auto started = std::chrono::steady_clock::now();
         static r8::input::InputManager input;
         input.setMachine(machine);
@@ -195,8 +177,8 @@ int main(int argc, char **argv) {
                 }
                 if (i == loadAt) printf("STATE load %s\n", machine->loadState((const uint8_t *) saved.data(), saved.size()) ? "ok" : "failed");
             }
-            if (!lua::pendingCart.empty()) {
-                printf("LOAD %s [%s]\n", lua::pendingCart.c_str(), lua::pendingParam.c_str());
+            if (lua::request != lua::Request::NONE) {
+                printf("LOAD %s [%s]\n", lua::request == lua::Request::LOAD ? lua::pendingCart.c_str() : "again", lua::pendingParam.c_str());
                 if (r8::io::switchCart(machine)) input.setMachine(machine);
             }
             input.manageKeyRepeat();

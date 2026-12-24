@@ -431,8 +431,8 @@ static int addk (FuncState *fs, TValue *key, TValue *v) {
   Proto *f = fs->f;
   TValue *idx = luaH_set(L, fs->ls->h, key);  /* index scanner table */
   int k, oldsize;
-  if (ttisinteger(idx)) {  /* is there an index there? */
-    k = cast_int(ivalue(idx));
+  if (ttisnumber(idx)) {  /* is there an index there? */
+    k = fixvalue(idx);
     /* correct value? (warning: must distinguish floats from integers!) */
     if (k < fs->nk && ttype(&f->k[k]) == ttype(v) &&
                       luaV_rawequalobj(&f->k[k], v))
@@ -443,7 +443,7 @@ static int addk (FuncState *fs, TValue *key, TValue *v) {
   k = fs->nk;
   /* numerical value does not need GC barrier;
      table has no metatable, so it does not need to invalidate cache */
-  setivalue(idx, k);
+  setfixvalue(idx, k);
   luaM_growvector(L, f->k, k, f->sizek, TValue, MAXARG_Ax, "constants");
   while (oldsize < f->sizek) setnilvalue(&f->k[oldsize++]);
   setobj(L, &f->k[k], v);
@@ -981,22 +981,13 @@ static int constfolding (FuncState *fs, int op, expdesc *e1,
   if (!tonumeral(e1, &v1) || !tonumeral(e2, &v2) || !validop(op, &v1, &v2))
     return 0;  /* non-numeric operands or not safe to fold */
   luaO_arith(fs->ls->L, op, &v1, &v2, &res);  /* does operation */
-  /* folded constants wrap like PICO-8 literals, so -32768 stays -32768 */
   if (ttisinteger(&res)) {
-    lua_Integer v = ivalue(&res);
-    if (v < -32768 || v > 32767)
-      v = (lua_Integer)((int16_t)(uint16_t)(v & 0xffff));
     e1->k = VKINT;
-    e1->u.ival = v;
+    e1->u.ival = ivalue(&res);
   }
-  else {  /* folds neither NaN nor 0.0 (to avoid problems with -0.0) */
-    lua_Number n = fltvalue(&res);
-    if (luai_numisnan(n) || n == 0)
-      return 0;
-    if (n >= 32768.0 || n < -32768.0)
-      n -= 65536.0 * l_mathop(floor)((n + 32768.0) / 65536.0);
+  else {
     e1->k = VKFLT;
-    e1->u.nval = n;
+    e1->u.nval = fltvalue(&res);
   }
   return 1;
 }
@@ -1080,6 +1071,9 @@ void luaK_prefix (FuncState *fs, UnOpr op, expdesc *e, int line) {
       codeunexpval(fs, cast(OpCode, op + OP_UNM), e, line);
       break;
     case OPR_NOT: codenot(fs, e); break;
+    case OPR_PEEK: case OPR_PEEK2: case OPR_PEEK4:
+      codeunexpval(fs, cast(OpCode, op - OPR_PEEK + OP_PEEK), e, line);
+      break;
     default: lua_assert(0);
   }
 }
@@ -1107,7 +1101,8 @@ void luaK_infix (FuncState *fs, BinOpr op, expdesc *v) {
     case OPR_MUL: case OPR_DIV: case OPR_IDIV:
     case OPR_MOD: case OPR_POW:
     case OPR_BAND: case OPR_BOR: case OPR_BXOR:
-    case OPR_SHL: case OPR_SHR: {
+    case OPR_SHL: case OPR_SHR:
+    case OPR_LSHR: case OPR_ROTL: case OPR_ROTR: {
       if (!tonumeral(v, NULL))
         luaK_exp2RK(fs, v);
       /* else keep numeral, which may be folded with 2nd operand */
@@ -1165,6 +1160,11 @@ void luaK_posfix (FuncState *fs, BinOpr op,
     case OPR_SHL: case OPR_SHR: {
       if (!constfolding(fs, op + LUA_OPADD, e1, e2))
         codebinexpval(fs, cast(OpCode, op + OP_ADD), e1, e2, line);
+      break;
+    }
+    case OPR_LSHR: case OPR_ROTL: case OPR_ROTR: {
+      if (!constfolding(fs, op - OPR_LSHR + LUA_OPLSHR, e1, e2))
+        codebinexpval(fs, cast(OpCode, op - OPR_LSHR + OP_LSHR), e1, e2, line);
       break;
     }
     case OPR_EQ: case OPR_LT: case OPR_LE:

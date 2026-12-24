@@ -41,7 +41,7 @@ namespace
 
   /* the waveforms follow measurements of PICO-8 output, t is the position within one period, and the buzz shapes are
      zepto8's, measured from PICO-8 WAV exports */
-  float wave(Waveform waveform, float t, double phase, bool buzz)
+  template<Waveform waveform, bool buzz> inline float wave(float t, double phase)
   {
     switch (waveform)
     {
@@ -89,6 +89,35 @@ namespace
     }
   }
 
+  template<Waveform waveform, bool buzz> void fillWave(const double* phase, float* out, size_t count)
+  {
+    for (size_t i = 0; i < count; ++i)
+      out[i] = wave<waveform, buzz>(fraction(phase[i]), phase[i]);
+  }
+
+  template<bool buzz> void fillWave(Waveform waveform, const double* phase, float* out, size_t count)
+  {
+    switch (waveform)
+    {
+    case Waveform::TRIANGLE: fillWave<Waveform::TRIANGLE, buzz>(phase, out, count); break;
+    case Waveform::TILTED_SAW: fillWave<Waveform::TILTED_SAW, buzz>(phase, out, count); break;
+    case Waveform::SAW: fillWave<Waveform::SAW, buzz>(phase, out, count); break;
+    case Waveform::SQUARE: fillWave<Waveform::SQUARE, buzz>(phase, out, count); break;
+    case Waveform::PULSE: fillWave<Waveform::PULSE, buzz>(phase, out, count); break;
+    case Waveform::ORGAN: fillWave<Waveform::ORGAN, buzz>(phase, out, count); break;
+    case Waveform::PHASER: fillWave<Waveform::PHASER, buzz>(phase, out, count); break;
+    default: std::fill_n(out, count, 0.0f); break;
+    }
+  }
+
+  void fillWave(Waveform waveform, bool buzz, const double* phase, float* out, size_t count)
+  {
+    if (buzz)
+      fillWave<true>(waveform, phase, out, count);
+    else
+      fillWave<false>(waveform, phase, out, count);
+  }
+
   /* the second wave detune adds, as a multiple of the note frequency, from zepto8's measurements */
   float detuneRatio(Waveform waveform, int32_t detune)
   {
@@ -125,19 +154,46 @@ namespace
       a2 = ((a + 1.0f) - (a - 1.0f) * cosw0 - sqra) / a0;
     }
 
-    float run(Shelf& s, float in) const
+    float run(float in, float x1, float x2, float y1, float y2) const
     {
-      const float out = b0 * in + b1 * s.x1 + b2 * s.x2 - a1 * s.y1 - a2 * s.y2;
-      s.x2 = s.x1;
-      s.x1 = in;
-      s.y2 = s.y1;
-      s.y1 = out;
-      return out;
+      return b0 * in + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
     }
   };
 
   const ShelfCoefficients dampLight(2400.0f, -6.0f);
   const ShelfCoefficients dampStrong(1000.0f, -12.0f);
+
+  void runShelves(Shelf& light, Shelf& strong, int32_t dampen, float* samples, size_t count)
+  {
+    const ShelfCoefficients first = dampLight, second = dampStrong;
+    float x1 = light.x1, x2 = light.x2;
+    float a1 = light.y1, a2 = light.y2, b1 = strong.y1, b2 = strong.y2;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+      const float in = samples[i];
+      const float a = first.run(in, x1, x2, a1, a2);
+      const float b = second.run(in, x1, x2, b1, b2);
+      x2 = x1;
+      x1 = in;
+      a2 = a1;
+      a1 = a;
+      b2 = b1;
+      b1 = b;
+      if (dampen)
+        samples[i] = dampen == 1 ? a : b;
+    }
+
+    light = {x1, x2, a1, a2};
+    strong = {x1, x2, b1, b2};
+  }
+
+  constexpr float QUIET = 1e-6f;
+
+  bool quiet(const Shelf& s)
+  {
+    return std::fabs(s.x1) < QUIET && std::fabs(s.x2) < QUIET && std::fabs(s.y1) < QUIET && std::fabs(s.y2) < QUIET;
+  }
 }
 
 void Voice::start(sound_index_t sound, int32_t first, int32_t notes)
@@ -192,20 +248,33 @@ void APU::initLowpass()
   lowpassAt = 0;
 }
 
-float APU::lowpass(float sample)
+void APU::lowpass(float* samples, size_t count)
 {
-  lowpassHistory[lowpassAt] = sample;
+  constexpr size_t LANES = 16;
+  float line[LOWPASS_TAPS - 1 + BLOCK + LANES] = {};
 
-  float out = 0.0f;
-  size_t at = lowpassAt;
-  for (size_t i = 0; i < LOWPASS_TAPS; ++i)
+  for (size_t i = 0; i < LOWPASS_TAPS - 1; ++i)
+    line[i] = lowpassHistory[(lowpassAt + 1 + i) % LOWPASS_TAPS];
+  std::copy_n(samples, count, line + LOWPASS_TAPS - 1);
+
+  for (size_t i = 0; i < count; ++i)
   {
-    out += lowpassTaps[i] * lowpassHistory[at];
-    at = at == 0 ? LOWPASS_TAPS - 1 : at - 1;
+    lowpassHistory[lowpassAt] = samples[i];
+    lowpassAt = lowpassAt + 1 == LOWPASS_TAPS ? 0 : lowpassAt + 1;
   }
 
-  lowpassAt = (lowpassAt + 1) % LOWPASS_TAPS;
-  return out;
+  for (size_t at = 0; at < count; at += LANES)
+  {
+    float sums[LANES] = {};
+    for (size_t tap = 0; tap < LOWPASS_TAPS; ++tap)
+    {
+      const float weight = lowpassTaps[tap];
+      const float* from = line + at + LOWPASS_TAPS - 1 - tap;
+      for (size_t i = 0; i < LANES; ++i)
+        sums[i] += weight * from[i];
+    }
+    std::copy_n(sums, std::min(LANES, count - at), samples + at);
+  }
 }
 
 void APU::init()
@@ -220,6 +289,8 @@ void APU::init()
   }
 
   initLowpass();
+  settled = 0;
+  silence = 0;
 
   pattern = -1;
   musicVolume = 1.0f;
@@ -327,6 +398,7 @@ void APU::startMusic(music_index_t index, int32_t fadeMs, int32_t mask)
     return;
   }
 
+  patterns = 0;
   musicMask = mask & 0x0f;
   musicStopping = false;
   musicVolume = fadeMs > 0 ? 0.0f : 1.0f;
@@ -392,6 +464,7 @@ void APU::startPattern(music_index_t index)
 
 void APU::advancePattern()
 {
+  ++patterns;
   const Music* m = memory.music(pattern);
 
   if (m->isStop())
@@ -443,69 +516,81 @@ int32_t APU::crossfadeSamples()
   return 120;
 }
 
-float APU::noise(Voice& voice, float frequency, const Sound* sound)
+void APU::noise(Voice& voice, const float* frequency, bool steady, const Sound* sound, const double* phase, float* out, size_t count)
 {
   /* zepto8's measurement: random steps through a low pass that follows the pitch, louder the lower the note, worked at 22050 Hz */
-  voice.noiseHalf = !voice.noiseHalf;
-  if (voice.noiseHalf)
+  float scale = 0.0f, level = 0.0f;
+
+  for (size_t i = 0; i < count; ++i)
   {
-    random ^= random << 13;
-    random ^= random >> 17;
-    random ^= random << 5;
-    const float white = (random >> 8) * (2.0f / 16777216.0f) - 1.0f;
+    if (i == 0 || !steady)
+    {
+      const float key = frequency[i] > 0.0f ? 33.0f + 12.0f * std::log2(frequency[i] / 440.0f) : 0.0f;
+      const float factor = 1.0f - std::max(0.0f, std::min(63.0f, key)) / 63.0f;
+      level = 1.0f + factor * factor;
+      scale = frequency[i] / keyHz(63);
+    }
 
-    const float scale = frequency / keyHz(63);
-    voice.noiseLast = voice.noise;
-    voice.noise = (voice.noiseLast + scale * white) / (1.0f + scale);
+    voice.noiseHalf = !voice.noiseHalf;
+    if (voice.noiseHalf)
+    {
+      random ^= random << 13;
+      random ^= random >> 17;
+      random ^= random << 5;
+      const float white = (random >> 8) * (2.0f / 16777216.0f) - 1.0f;
+
+      voice.noiseLast = voice.noise;
+      voice.noise = (voice.noiseLast + scale * white) / (1.0f + scale);
+    }
+
+    out[i] = voice.noise * 1.5f * level;
   }
-
-  const float key = frequency > 0.0f ? 33.0f + 12.0f * std::log2(frequency / 440.0f) : 0.0f;
-  const float factor = 1.0f - std::max(0.0f, std::min(63.0f, key)) / 63.0f;
-  float out = voice.noise * 1.5f * (1.0f + factor * factor);
 
   if (sound->flags & 0x02)
-  {
-    const float t = fraction(voice.phase);
-    out *= 2.0f * (t < 0.5f ? t : t - 1.0f);
-  }
-
-  return out;
-}
-
-float APU::oscillator(Voice& voice, Waveform waveform, float frequency, const Sound* sound)
-{
-  float out;
-
-  if (waveform == Waveform::NOISE)
-    out = noise(voice, frequency, sound);
-  else
-  {
-    const bool buzz = sound->buzz();
-    out = wave(waveform, fraction(voice.phase), voice.phase, buzz);
-
-    const int32_t detune = sound->detune();
-    if (detune)
+    for (size_t i = 0; i < count; ++i)
     {
-      /* organ's second wave two octaves up is a plain triangle */
-      const Waveform second = detune == 2 && waveform == Waveform::ORGAN ? Waveform::TRIANGLE : waveform;
-      out += 0.5f * wave(second, fraction(voice.detunePhase), voice.detunePhase, buzz);
-      voice.detunePhase += frequency * detuneRatio(waveform, detune) / SAMPLE_RATE;
+      const float t = fraction(phase[i]);
+      out[i] *= 2.0f * (t < 0.5f ? t : t - 1.0f);
     }
-  }
-
-  voice.phase += double(frequency) / SAMPLE_RATE;
-  if (voice.phase > 1048576.0)
-    voice.phase -= 1048576.0;
-
-  return out;
 }
 
-/* instrument is set for a top level sound, whose notes may play sfx 0 to 7 as instruments through that second voice, and
-   ghosts is the channel that keeps a copy of the sound to fade out when a note changes */
-float APU::renderVoice(Voice& voice, channel_index_t channel, int32_t keyShift, float pitchScale, float volumeScale, Voice* instrument, Channel* ghosts)
+void APU::oscillator(Voice& voice, Waveform waveform, const float* frequency, bool steady, const Sound* sound, const double* phase, float* out, size_t count)
+{
+  if (waveform == Waveform::NOISE)
+  {
+    noise(voice, frequency, steady, sound, phase, out, count);
+    return;
+  }
+
+  const bool buzz = sound->buzz();
+  fillWave(waveform, buzz, phase, out, count);
+
+  const int32_t detune = sound->detune();
+  if (!detune)
+    return;
+
+  double at[BLOCK];
+  float extra[BLOCK];
+  const float ratio = detuneRatio(waveform, detune);
+  for (size_t i = 0; i < count; ++i)
+  {
+    at[i] = voice.detunePhase;
+    voice.detunePhase += frequency[i] * ratio / SAMPLE_RATE;
+  }
+
+  /* organ's second wave two octaves up is a plain triangle */
+  fillWave(detune == 2 && waveform == Waveform::ORGAN ? Waveform::TRIANGLE : waveform, buzz, at, extra, count);
+  for (size_t i = 0; i < count; ++i)
+    out[i] += 0.5f * extra[i];
+}
+
+size_t APU::renderNote(Voice& voice, channel_index_t channel, int32_t keyShift, const float* pitchScale, const float* volumeScale, Voice* instrument, Channel* ghosts, float* out, size_t count)
 {
   if (!voice.active())
-    return 0.0f;
+  {
+    std::fill_n(out, count, 0.0f);
+    return count;
+  }
 
   const Sound* sound = memory.sound(voice.index);
   int32_t n = voice.fade > 0 || voice.frozen ? voice.note : int32_t(voice.offset);
@@ -526,7 +611,8 @@ float APU::renderVoice(Voice& voice, channel_index_t channel, int32_t keyShift, 
       voice.stop();
       if (instrument)
         instrument->stop();
-      return 0.0f;
+      *out = 0.0f;
+      return 1;
     }
   }
 
@@ -584,123 +670,231 @@ float APU::renderVoice(Voice& voice, channel_index_t channel, int32_t keyShift, 
   }
 
   const SoundSample note = sound->samples[n];
-  const float t = std::min(float(voice.offset - n), 0.999f);
+  const Effect effect = note.effect();
   const int32_t key = note.pitch() + keyShift;
   const float base = keyHz(key);
-  float frequency = base;
-  float volume = note.volume() / 7.0f;
+  const float loudness = note.volume() / 7.0f;
 
-  switch (note.effect())
+  float along[BLOCK], frequency[BLOCK], volume[BLOCK];
+  const int64_t clock = voice.clock;
+  const bool fading = voice.fade > 0;
+
+  if (fading)
+    count = std::min(count, size_t(voice.fade));
+
+  if (voice.frozen || fading)
+    std::fill_n(along, count, std::min(float(voice.offset - n), 0.999f));
+  else
+  {
+    const double step = 1.0 / noteSamples(sound, channel);
+    for (size_t i = 0; i < count; ++i)
+    {
+      along[i] = std::min(float(voice.offset - n), 0.999f);
+      voice.offset += step;
+      voice.played += step;
+      if (int32_t(voice.offset) != n)
+        count = i + 1;
+    }
+  }
+  voice.clock += count;
+
+  bool steady = !pitchScale;
+  std::fill_n(frequency, count, base);
+  std::fill_n(volume, count, loudness);
+
+  switch (effect)
   {
   case Effect::SLIDE:
     /* slides from the previous note and its volume, not towards the next one */
     if (voice.lastKey != NO_KEY)
     {
-      frequency = lerp(keyHz(voice.lastKey), base, t);
+      const float from = keyHz(voice.lastKey);
+      steady = false;
+      for (size_t i = 0; i < count; ++i)
+        frequency[i] = lerp(from, base, along[i]);
       if (voice.lastVolume > 0.0f)
-        volume = lerp(voice.lastVolume, volume, t);
+        for (size_t i = 0; i < count; ++i)
+          volume[i] = lerp(voice.lastVolume, loudness, along[i]);
     }
     break;
   case Effect::VIBRATO:
-  {
     /* half a semitone at 7.5 Hz whatever the speed */
-    const float wobble = std::fabs(fraction(7.5 * voice.clock / SAMPLE_RATE) - 0.5f) - 0.25f;
-    frequency = lerp(base, base * 1.059463094f, wobble);
+    steady = false;
+    for (size_t i = 0; i < count; ++i)
+    {
+      const float wobble = std::fabs(fraction(7.5 * (clock + int64_t(i)) / SAMPLE_RATE) - 0.5f) - 0.25f;
+      frequency[i] = lerp(base, base * 1.059463094f, wobble);
+    }
     break;
-  }
   case Effect::DROP:
     /* measured on PICO-8: a note that plays an sfx instrument keeps its pitch through a drop */
     if (!(instrument && note.useSfx()))
-      frequency *= 1.0f - t;
+    {
+      steady = false;
+      for (size_t i = 0; i < count; ++i)
+        frequency[i] *= 1.0f - along[i];
+    }
     break;
   case Effect::FADE_IN:
-    volume *= t;
+    for (size_t i = 0; i < count; ++i)
+      volume[i] *= along[i];
     break;
   case Effect::FADE_OUT:
-    volume *= 1.0f - t;
+    for (size_t i = 0; i < count; ++i)
+      volume[i] *= 1.0f - along[i];
     break;
   case Effect::ARPEGGIO_FAST:
   case Effect::ARPEGGIO_SLOW:
   {
     /* steps through the group of four notes every 4 or 8 ticks, twice as fast at speed 8 or below */
-    int64_t ticks = note.effect() == Effect::ARPEGGIO_FAST ? 4 : 8;
-    if (sound->speed <= 8)
-      ticks /= 2;
-    const int32_t step = int32_t(voice.clock / (ticks * SAMPLES_PER_TICK));
-    frequency = keyHz(sound->samples[(n & ~3) | (step & 3)].pitch() + keyShift);
+    const int64_t length = (effect == Effect::ARPEGGIO_FAST ? 4 : 8) / (sound->speed <= 8 ? 2 : 1) * SAMPLES_PER_TICK;
+    steady = false;
+    for (size_t i = 0; i < count;)
+    {
+      const int64_t at = clock + int64_t(i);
+      const int32_t step = int32_t(at / length);
+      const size_t end = std::min(count, i + size_t(length - at % length));
+      std::fill(frequency + i, frequency + end, keyHz(sound->samples[(n & ~3) | (step & 3)].pitch() + keyShift));
+      i = end;
+    }
     break;
   }
   default:
     break;
   }
 
-  frequency *= pitchScale;
-  volume *= volumeScale;
+  if (pitchScale)
+    for (size_t i = 0; i < count; ++i)
+      frequency[i] *= pitchScale[i];
+  if (volumeScale)
+    for (size_t i = 0; i < count; ++i)
+      volume[i] *= volumeScale[i];
 
   /* a short glide between volumes keeps note changes from clicking */
-  voice.volume += (volume - voice.volume) * 0.04f;
+  float level = voice.volume;
+  for (size_t i = 0; i < count; ++i)
+  {
+    level += (volume[i] - level) * 0.04f;
+    volume[i] = level;
+  }
+  voice.volume = level;
 
-  float out;
   if (instrument && note.useSfx())
-    out = renderVoice(*instrument, channel, key - 24, frequency / base, voice.volume, nullptr, nullptr);
+  {
+    for (size_t i = 0; i < count; ++i)
+      frequency[i] /= base;
+    renderVoice(*instrument, channel, key - 24, steady ? nullptr : frequency, volume, nullptr, out, count);
+  }
   else
   {
-    const double phase = voice.phase;
-    out = oscillator(voice, note.waveform(), frequency, sound) * voice.volume;
+    double phase[BLOCK];
+    double at = voice.phase;
+
+    if (steady)
+    {
+      const double step = double(frequency[0]) / SAMPLE_RATE;
+      for (size_t i = 0; i < count; ++i)
+      {
+        phase[i] = at;
+        at += step;
+        if (at > 1048576.0)
+          at -= 1048576.0;
+      }
+    }
+    else
+    {
+      double steps[BLOCK];
+      for (size_t i = 0; i < count; ++i)
+        steps[i] = double(frequency[i]) / SAMPLE_RATE;
+      for (size_t i = 0; i < count; ++i)
+      {
+        phase[i] = at;
+        at += steps[i];
+        if (at > 1048576.0)
+          at -= 1048576.0;
+      }
+    }
+    voice.phase = at;
+
+    oscillator(voice, note.waveform(), frequency, steady, sound, phase, out, count);
+    for (size_t i = 0; i < count; ++i)
+      out[i] *= volume[i];
 
     if (voice.crossfade > 0)
     {
-      const float k = float(voice.crossfade) / float(crossfadeSamples());
-      const float before = wave(Waveform(voice.crossfadeWave), fraction(phase), phase, sound->buzz()) * voice.crossfadeVolume;
-      out = out * (1.0f - k) + before * k;
-      --voice.crossfade;
+      float before[BLOCK];
+      const size_t length = std::min(count, size_t(voice.crossfade));
+      fillWave(Waveform(voice.crossfadeWave), sound->buzz(), phase, before, length);
+      for (size_t i = 0; i < length; ++i)
+      {
+        const float k = float(voice.crossfade - int32_t(i)) / float(crossfadeSamples());
+        out[i] = out[i] * (1.0f - k) + before[i] * voice.crossfadeVolume * k;
+      }
+      voice.crossfade -= int32_t(length);
     }
   }
 
-  if (voice.frozen)
+  if (fading && !voice.frozen)
   {
-    ++voice.clock;
-    return out;
-  }
-
-  if (voice.fade > 0)
-  {
-    out *= float(voice.fade) / float(END_FADE_SAMPLES);
-    if (--voice.fade == 0)
+    for (size_t i = 0; i < count; ++i)
+      out[i] *= float(voice.fade - int32_t(i)) / float(END_FADE_SAMPLES);
+    voice.fade -= int32_t(count);
+    if (voice.fade == 0)
     {
       voice.stop();
       if (instrument)
         instrument->stop();
     }
-    ++voice.clock;
-    return out;
   }
 
-  const double step = 1.0 / noteSamples(sound, channel);
-  voice.offset += step;
-  voice.played += step;
-  ++voice.clock;
-
-  return out;
+  return count;
 }
 
-float APU::renderChannel(Channel& c, channel_index_t index)
+void APU::renderVoice(Voice& voice, channel_index_t channel, int32_t keyShift, const float* pitchScale, const float* volumeScale, Voice* instrument, float* out, size_t count)
 {
+  for (size_t done = 0; done < count;)
+    done += renderNote(voice, channel, keyShift, pitchScale ? pitchScale + done : nullptr, volumeScale ? volumeScale + done : nullptr, instrument, nullptr, out + done, count - done);
+}
+
+bool APU::renderChannel(Channel& c, channel_index_t index, uint32_t mark, float* out, size_t count, size_t& active)
+{
+  active = 0;
   if (c.voice.active())
     c.flags = memory.sound(c.voice.index)->flags;
-
-  float out = renderVoice(c.voice, index, 0, 1.0f, 1.0f, &c.instrument, &c);
-
-  if (c.ghostCount > 0)
+  else if (c.ghostCount == 0 && (settled & mark))
   {
-    const float k = float(c.ghostCount) / float(ghostSamples());
-    const float before = renderVoice(c.ghostVoice, index, 0, 1.0f, 1.0f, &c.ghostInstrument, nullptr);
-    out = out * (1.0f - k) + before * k;
-    if (--c.ghostCount == 0)
+    c.echoAt = (c.echoAt + count) % c.echo.size();
+    return false;
+  }
+
+  const bool sounding = c.voice.active() || c.ghostCount > 0;
+
+  for (size_t done = 0; done < count;)
+  {
+    const bool playing = c.voice.active();
+    const size_t length = renderNote(c.voice, index, 0, nullptr, nullptr, &c.instrument, &c, out + done, count - done);
+
+    if (c.ghostCount > 0)
     {
-      c.ghostVoice.stop();
-      c.ghostInstrument.stop();
+      float before[BLOCK];
+      const size_t fading = std::min(length, size_t(c.ghostCount));
+      renderVoice(c.ghostVoice, index, 0, nullptr, nullptr, &c.ghostInstrument, before, fading);
+      for (size_t i = 0; i < fading; ++i)
+      {
+        const float k = float(c.ghostCount - int32_t(i)) / float(ghostSamples());
+        out[done + i] = out[done + i] * (1.0f - k) + before[i] * k;
+      }
+      c.ghostCount -= int32_t(fading);
+      if (c.ghostCount == 0)
+      {
+        c.ghostVoice.stop();
+        c.ghostInstrument.stop();
+      }
     }
+
+    done += length;
+    if (playing)
+      active = done;
   }
 
   Sound flags;
@@ -711,32 +905,41 @@ float APU::renderChannel(Channel& c, channel_index_t index)
   int32_t reverb = flags.reverb();
   if (control(1) & bit) reverb = std::max(reverb, 1);
   if (control(1) & strong) reverb = 2;
-  if (reverb)
+  float loudest = 0.0f;
+  for (size_t i = 0; i < count; ++i)
   {
-    const size_t delay = reverb == 1 ? 2 * SAMPLES_PER_TICK : 4 * SAMPLES_PER_TICK;
-    const float echoed = c.echo[(c.echoAt + c.echo.size() - delay) % c.echo.size()];
-    out += echoed * 0.5f;
-    c.echo[c.echoAt] = out;
+    if (reverb)
+    {
+      const size_t delay = reverb == 1 ? 2 * SAMPLES_PER_TICK : 4 * SAMPLES_PER_TICK;
+      out[i] += c.echo[(c.echoAt + c.echo.size() - delay) % c.echo.size()] * 0.5f;
+      c.echo[c.echoAt] = out[i];
+      loudest = std::max(loudest, std::fabs(out[i]));
+    }
+    else
+      c.echo[c.echoAt] = 0.0f;
+    c.echoAt = (c.echoAt + 1) % c.echo.size();
   }
-  else
-    c.echo[c.echoAt] = 0.0f;
-  c.echoAt = (c.echoAt + 1) % c.echo.size();
 
   /* both shelves run all the time so switching dampen on mid sound starts from a settled state */
   int32_t dampen = flags.dampen();
   if (control(3) & bit) dampen = std::max(dampen, 1);
   if (control(3) & strong) dampen = 2;
-  const float light = dampLight.run(c.dampLight, out);
-  const float strongOut = dampStrong.run(c.dampStrong, out);
-  if (dampen == 1)
-    out = light;
-  else if (dampen == 2)
-    out = strongOut;
+  runShelves(c.dampLight, c.dampStrong, dampen, out, count);
 
   if (control(2) & bit)
-    out = std::max(-0.25f, std::min(0.25f, out * 3.0f));
+    for (size_t i = 0; i < count; ++i)
+      out[i] = std::max(-0.25f, std::min(0.25f, out[i] * 3.0f));
 
-  return out;
+  settled &= ~mark;
+  if (!sounding && loudest < QUIET && quiet(c.dampLight) && quiet(c.dampStrong) &&
+      std::all_of(c.echo.begin(), c.echo.end(), [](float sample) { return std::fabs(sample) < QUIET; }))
+  {
+    c.dampLight = c.dampStrong = Shelf();
+    c.echo.fill(0.0f);
+    settled |= mark;
+  }
+
+  return true;
 }
 
 const Voice* APU::audible(channel_index_t channel) const
@@ -768,44 +971,83 @@ void APU::renderSounds(int16_t* dest, size_t totalSamples)
 {
   mutex.lock();
 
-  for (size_t s = 0; s < totalSamples; ++s)
+  while (totalSamples > 0)
   {
+    size_t count = std::min(totalSamples, +BLOCK);
+
     if (pattern >= 0 && ++patternPlayed > patternLength)
       advancePattern();
 
-    if (pattern >= 0 && musicFade != 0.0f)
+    float levels[BLOCK];
+    if (pattern >= 0)
     {
-      musicVolume = std::max(0.0f, std::min(1.0f, musicVolume + musicFade));
-      if (musicStopping && musicVolume <= 0.0f)
-        stopMusic();
-      else if (!musicStopping && musicVolume >= 1.0f)
-        musicFade = 0.0f;
+      count = std::min<int64_t>(count, std::max<int64_t>(1, patternLength - patternPlayed + 1));
+      for (size_t i = 0; i < count; ++i)
+      {
+        if (musicFade != 0.0f)
+        {
+          const float volume = std::max(0.0f, std::min(1.0f, musicVolume + musicFade));
+          if (musicStopping && volume <= 0.0f)
+          {
+            if (i == 0)
+            {
+              musicVolume = volume;
+              stopMusic();
+            }
+            else
+              count = i;
+            break;
+          }
+          musicVolume = volume;
+          if (!musicStopping && musicVolume >= 1.0f)
+            musicFade = 0.0f;
+        }
+        levels[i] = musicVolume;
+      }
     }
+    if (pattern >= 0)
+      patternPlayed += count - 1;
+    else
+      std::fill_n(levels, count, musicVolume);
 
-    float mix = 0.0f;
+    float mix[BLOCK] = {};
+    float above[BLOCK], below[BLOCK];
+    bool heard = false;
 
     for (size_t i = 0; i < CHANNEL_COUNT; ++i)
     {
-      const bool overridden = sfxChannels[i].voice.active();
-      const float music = renderChannel(musicChannels[i], i) * musicVolume;
-      const float sound = renderChannel(sfxChannels[i], i);
+      size_t playing, covered;
+      const bool music = renderChannel(musicChannels[i], i, 0x10u << i, below, count, playing);
+      const bool sound = renderChannel(sfxChannels[i], i, 0x01u << i, above, count, covered);
 
-      if (_soundEnabled)
-        mix += sound;
-      if (_musicEnabled && !overridden)
-        mix += music;
+      heard |= music || sound;
+      for (size_t s = 0; sound && _soundEnabled && s < count; ++s)
+        mix[s] += above[s];
+
+      for (size_t s = covered; music && _musicEnabled && s < count; ++s)
+        mix[s] += below[s] * levels[s];
     }
 
-    mix = lowpass(mix);
+    silence = heard ? 0 : silence + count;
+    if (silence < LOWPASS_TAPS + BLOCK)
+      lowpass(mix, count);
+    else
+      silence = LOWPASS_TAPS + BLOCK;
 
-    /* four channels at once can pass full scale, and a hard clip there is what makes busy moments sound crunchy,
-       so anything above the knee bends towards full scale instead */
-    constexpr float knee = 0.6f;
-    const float level = std::fabs(mix);
-    if (level > knee)
-      mix = std::copysign(knee + (1.0f - knee) * std::tanh((level - knee) / (1.0f - knee)), mix);
+    for (size_t s = 0; s < count; ++s)
+    {
+      /* four channels at once can pass full scale, and a hard clip there is what makes busy moments sound crunchy,
+         so anything above the knee bends towards full scale instead */
+      constexpr float knee = 0.6f;
+      const float level = std::fabs(mix[s]);
+      if (level > knee)
+        mix[s] = std::copysign(knee + (1.0f - knee) * std::tanh((level - knee) / (1.0f - knee)), mix[s]);
 
-    dest[s] = int16_t(std::max(-32767.0f, std::min(32767.0f, mix * 32767.0f)));
+      dest[s] = int16_t(std::max(-32767.0f, std::min(32767.0f, mix[s] * 32767.0f)));
+    }
+
+    dest += count;
+    totalSamples -= count;
   }
 
   mutex.unlock();
@@ -977,6 +1219,8 @@ bool APU::loadState(const std::string& in)
   if (ok && legacy) copyState(*legacy, *current, fromLegacy);
 
   mutex.lock();
+  settled = 0;
+  silence = 0;
   if (ok)
   {
     sfxChannels = current->sfxChannels;

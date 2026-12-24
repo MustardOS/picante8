@@ -81,157 +81,51 @@ int luaO_ceillog2 (unsigned int x) {
 }
 
 
-static lua_Integer intarith (lua_State *L, int op, lua_Integer v1,
-                                                   lua_Integer v2) {
-  switch (op) {
-    case LUA_OPADD: return intop(+, v1, v2);
-    case LUA_OPSUB:return intop(-, v1, v2);
-    case LUA_OPMUL:return intop(*, v1, v2);
-    case LUA_OPMOD: return luaV_mod(L, v1, v2);
-    case LUA_OPIDIV: return luaV_div(L, v1, v2);
-    case LUA_OPBAND: return intop(&, v1, v2);
-    case LUA_OPBOR: return intop(|, v1, v2);
-    case LUA_OPBXOR: return intop(^, v1, v2);
-    case LUA_OPSHL: return luaV_shiftl(v1, v2);
-    case LUA_OPSHR: return luaV_shiftl(v1, -v2);
-    case LUA_OPUNM: return intop(-, 0, v1);
-    case LUA_OPBNOT: return intop(^, ~l_castS2U(0), v1);
-    default: lua_assert(0); return 0;
-  }
-}
-
-
-static lua_Number numarith (lua_State *L, int op, lua_Number v1,
-                                                  lua_Number v2) {
-  switch (op) {
-    case LUA_OPADD: return luai_numadd(L, v1, v2);
-    case LUA_OPSUB: return luai_numsub(L, v1, v2);
-    case LUA_OPMUL: return luai_nummul(L, v1, v2);
-    case LUA_OPDIV: return luai_numdiv(L, v1, v2);
-    case LUA_OPPOW: return luai_numpow(L, v1, v2);
-    case LUA_OPIDIV: return luai_numidiv(L, v1, v2);
-    case LUA_OPUNM: return luai_numunm(L, v1);
-    case LUA_OPMOD: {
-      lua_Number m;
-      luai_nummod(L, v1, v2, m);
-      return m;
-    }
-    default: lua_assert(0); return 0;
-  }
-}
-
-
-/*
-** PICO-8 numbers are 16.16 fixed point, so its bitwise operators work on
-** those 32 bits: '3 >> 1' is 1.5 and '-1 >> 1' is -0.5.
-*/
-static int p8_tofix (const TValue *o, int32_t *out) {
-  lua_Number n;
-  if (ttisinteger(o)) {
-    *out = (int32_t)(uint32_t)((lua_Unsigned)ivalue(o) << 16);
+int luaO_tofix (const TValue *o, lua_Fixed *out) {
+  TValue v;
+  if (ttisnumber(o)) {
+    *out = fixvalue(o);
     return 1;
   }
-  if (tonumber(o, &n)) {
-    *out = (int32_t)(uint32_t)(int64_t)floor((double)n * 65536.0);
+  if (ttisstring(o) && luaO_str2num(svalue(o), &v) == vslen(o) + 1) {
+    *out = fixvalue(&v);
     return 1;
   }
   return 0;
 }
 
 
-static void p8_setfix (TValue *res, int32_t v) {
-  if ((v & 0xffff) == 0) {
-    setivalue(res, (lua_Integer)(v >> 16));
-  }
-  else {
-    setfltvalue(res, cast_num((double)v / 65536.0));
-  }
-}
-
-
-int luaO_p8bitwise (int op, const TValue *p1, const TValue *p2, TValue *res) {
-  int32_t a, b;
-  uint32_t ua;
-  int n;
-  if (!p8_tofix(p1, &a) || !p8_tofix(p2, &b))
-    return 0;
-  n = b >> 16;  /* shift amounts use the integer part */
-  ua = (uint32_t)a;
-  switch (op) {
-    case LUA_OPBAND: a = a & b; break;
-    case LUA_OPBOR: a = a | b; break;
-    case LUA_OPBXOR: a = a ^ b; break;
-    case LUA_OPBNOT: a = ~a; break;
-    case LUA_OPSHL:
-      if (n >= 32 || n <= -32) a = 0;
-      else if (n >= 0) a = (int32_t)(ua << n);
-      else a = a >> -n;
-      break;
-    case LUA_OPSHR:
-      if (n >= 32) a = a < 0 ? -1 : 0;
-      else if (n <= -32) a = 0;
-      else if (n >= 0) a = a >> n;
-      else a = (int32_t)(ua << -n);
-      break;
-    case LUA_OPLSHR:
-      if (n >= 32 || n <= -32) a = 0;
-      else if (n >= 0) a = (int32_t)(ua >> n);
-      else a = (int32_t)(ua << -n);
-      break;
-    case LUA_OPROTL:
-      n &= 31;
-      a = (int32_t)(n ? (ua << n) | (ua >> (32 - n)) : ua);
-      break;
-    case LUA_OPROTR:
-      n &= 31;
-      a = (int32_t)(n ? (ua >> n) | (ua << (32 - n)) : ua);
-      break;
-    default: return 0;
-  }
-  p8_setfix(res, a);
-  return 1;
-}
-
-
 void luaO_arith (lua_State *L, int op, const TValue *p1, const TValue *p2,
                  TValue *res) {
-  switch (op) {
-    case LUA_OPBAND: case LUA_OPBOR: case LUA_OPBXOR:
-    case LUA_OPSHL: case LUA_OPSHR:
-    case LUA_OPBNOT: {  /* PICO-8 fixed point bits */
-      if (luaO_p8bitwise(op, p1, p2, res))
-        return;
-      else break;  /* go to the end */
+  lua_Fixed a, b;
+  if (luaO_tofix(p1, &a) && luaO_tofix(p2, &b)) {
+    switch (op) {
+      case LUA_OPADD: a = fix_add(a, b); break;
+      case LUA_OPSUB: a = fix_sub(a, b); break;
+      case LUA_OPMUL: a = fix_mul(a, b); break;
+      case LUA_OPDIV: a = fix_div(a, b); break;
+      case LUA_OPIDIV: a = fix_idiv(a, b); break;
+      case LUA_OPMOD: a = fix_mod(a, b); break;
+      case LUA_OPPOW: a = fix_pow(a, b); break;
+      case LUA_OPUNM: a = fix_neg(a); break;
+      case LUA_OPBAND: a = a & b; break;
+      case LUA_OPBOR: a = a | b; break;
+      case LUA_OPBXOR: a = a ^ b; break;
+      case LUA_OPBNOT: a = ~a; break;
+      case LUA_OPSHL: a = fix_shl(a, b); break;
+      case LUA_OPSHR: a = fix_shr(a, b); break;
+      case LUA_OPLSHR: a = fix_lshr(a, b); break;
+      case LUA_OPROTL: a = fix_rotl(a, b); break;
+      case LUA_OPROTR: a = fix_rotr(a, b); break;
+      default: lua_assert(0);
     }
-    case LUA_OPLSHR: case LUA_OPROTL: case LUA_OPROTR: {
-      if (luaO_p8bitwise(op, p1, p2, res))
-        return;
-      luaG_runerror(L, "attempt to perform bitwise operation on a non-number value");
-      return;
-    }
-    case LUA_OPDIV: case LUA_OPPOW: {  /* operate only on floats */
-      lua_Number n1; lua_Number n2;
-      if (tonumber(p1, &n1) && tonumber(p2, &n2)) {
-        setfltvalue(res, numarith(L, op, n1, n2));
-        return;
-      }
-      else break;  /* go to the end */
-    }
-    default: {  /* other operations */
-      lua_Number n1; lua_Number n2;
-      if (ttisinteger(p1) && ttisinteger(p2)) {
-        setivalue(res, intarith(L, op, ivalue(p1), ivalue(p2)));
-        return;
-      }
-      else if (tonumber(p1, &n1) && tonumber(p2, &n2)) {
-        setfltvalue(res, numarith(L, op, n1, n2));
-        return;
-      }
-      else break;  /* go to the end */
-    }
+    setfixvalue(res, a);
+    return;
   }
   /* could not perform raw operation; try metamethod */
   lua_assert(L != NULL);  /* should not fail when folding (compile time) */
+  if (op == LUA_OPLSHR || op == LUA_OPROTL || op == LUA_OPROTR)
+    luaG_opinterror(L, p1, p2, "perform arithmetic on");
   luaT_trybinTM(L, p1, p2, res, cast(TMS, (op - LUA_OPADD) + TM_ADD));
 }
 
@@ -242,233 +136,56 @@ int luaO_hexavalue (int c) {
 }
 
 
-static int isneg (const char **s) {
-  if (**s == '-') { (*s)++; return 1; }
-  else if (**s == '+') (*s)++;
-  return 0;
-}
-
-
-
-/*
-** {==================================================================
-** Lua's implementation for 'lua_strx2number'
-** ===================================================================
-*/
-
-#if !defined(lua_strx2number)
-
-/* maximum number of significant digits to read (to avoid overflows
-   even with single floats) */
-#define MAXSIGDIG	30
-
-/*
-** convert an hexadecimal numeric string to a number, following
-** C99 specification for 'strtod'
-*/
-static lua_Number lua_strx2number (const char *s, char **endptr) {
-  int dot = lua_getlocaledecpoint();
-  lua_Number r = 0.0;  /* result (accumulator) */
-  int sigdig = 0;  /* number of significant digits */
-  int nosigdig = 0;  /* number of non-significant digits */
-  int e = 0;  /* exponent correction */
-  int neg;  /* 1 if number is negative */
-  int hasdot = 0;  /* true after seen a dot */
-  *endptr = cast(char *, s);  /* nothing is valid yet */
-  while (lisspace(cast_uchar(*s))) s++;  /* skip initial spaces */
-  neg = isneg(&s);  /* check signal */
-  if (!(*s == '0' && (*(s + 1) == 'x' || *(s + 1) == 'X')))  /* check '0x' */
-    return 0.0;  /* invalid format (no '0x') */
-  for (s += 2; ; s++) {  /* skip '0x' and read numeral */
-    if (*s == dot) {
-      if (hasdot) break;  /* second dot? stop loop */
-      else hasdot = 1;
-    }
-    else if (lisxdigit(cast_uchar(*s))) {
-      if (sigdig == 0 && *s == '0')  /* non-significant digit (zero)? */
-        nosigdig++;
-      else if (++sigdig <= MAXSIGDIG)  /* can read it without overflow? */
-          r = (r * cast_num(16.0)) + luaO_hexavalue(*s);
-      else e++; /* too many digits; ignore, but still count for exponent */
-      if (hasdot) e--;  /* decimal digit? correct exponent */
-    }
-    else break;  /* neither a dot nor a digit */
+static const char *readdigits (const char *s, int base, unsigned int *bits) {
+  unsigned int whole = 0;
+  unsigned long long part = 0, scale = 1;
+  int digits = 0;
+  for (;; s++, digits++) {
+    const int c = cast_uchar(*s);
+    if (!lisxdigit(c) || luaO_hexavalue(c) >= base) break;
+    whole = whole * base + luaO_hexavalue(c);
   }
-  if (nosigdig + sigdig == 0)  /* no digits? */
-    return 0.0;  /* invalid format */
-  *endptr = cast(char *, s);  /* valid up to here */
-  e *= 4;  /* each digit multiplies/divides value by 2^4 */
-  if (*s == 'p' || *s == 'P') {  /* exponent part? */
-    int exp1 = 0;  /* exponent value */
-    int neg1;  /* exponent signal */
-    s++;  /* skip 'p' */
-    neg1 = isneg(&s);  /* signal */
-    if (!lisdigit(cast_uchar(*s)))
-      return 0.0;  /* invalid; must have at least one digit */
-    while (lisdigit(cast_uchar(*s)))  /* read exponent */
-      exp1 = exp1 * 10 + *(s++) - '0';
-    if (neg1) exp1 = -exp1;
-    e += exp1;
-    *endptr = cast(char *, s);  /* valid up to here */
-  }
-  if (neg) r = -r;
-  return l_mathop(ldexp)(r, e);
-}
-
-#endif
-/* }====================================================== */
-
-lua_Number lua_strb2number(const char* s, char** endptr)
-{
-  if (s[0] != '0' || (s[1] != 'b' && s[1] != 'B')) {
-    *endptr = (char*)s;  /* not binary, so nothing was recognised */
-    return 0.0f;
-  }
-
-  s += 2;
-
-  //TODO: additional checks on wrong format
-
-  lua_Number result = 0.0f;
-
-  while (*s == '0') ++s;
-  while (*s == '1' || *s == '0')
-  {
-    result *= 2.0f;
-    result += (*s == '1') ? 1 : 0;
-    ++s;
-  }
-
   if (*s == '.')
-  {
-    int fractional = 0;
-    int digits = 0;
-    ++s;
-
-    while (*s == '1' || *s == '0')
-    {
-      fractional <<= 1;
-      fractional += (*s == '1') ? 1 : 0;
-      ++s;
-      ++digits;
-
-      float total = 1 << digits;
-      result += fractional / total;
+    for (s++; ; s++, digits++) {
+      const int c = cast_uchar(*s);
+      if (!lisxdigit(c) || luaO_hexavalue(c) >= base) break;
+      if (scale < 20000000000000ULL) {
+        part = part * base + luaO_hexavalue(c);
+        scale *= base;
+      }
     }
-  }
-
-  *endptr = cast(char*, s);
-  return result;
-}
-
-/* maximum length of a numeral */
-#if !defined (L_MAXLENNUM)
-#define L_MAXLENNUM	200
-#endif
-
-static const char *l_str2dloc (const char *s, lua_Number *result, int mode) {
-  char *endptr;
-
-  if (mode == 'b')
-    *result = lua_strb2number(s, &endptr);
-  else
-    *result = (mode == 'x') ? lua_strx2number(s, &endptr)  /* try to convert */
-                          : lua_str2number(s, &endptr);
-  if (endptr == s) return NULL;  /* nothing recognized? */
-  while (lisspace(cast_uchar(*endptr))) endptr++;  /* skip trailing spaces */
-  return (*endptr == '\0') ? endptr : NULL;  /* OK if no trailing characters */
-}
-
-
-/*
-** Convert string 's' to a Lua number (put in 'result'). Return NULL
-** on fail or the address of the ending '\0' on success.
-** 'pmode' points to (and 'mode' contains) special things in the string:
-** - 'x'/'X' means an hexadecimal numeral
-** - 'n'/'N' means 'inf' or 'nan' (which should be rejected)
-** - '.' just optimizes the search for the common case (nothing special)
-** This function accepts both the current locale or a dot as the radix
-** mark. If the convertion fails, it may mean number has a dot but
-** locale accepts something else. In that case, the code copies 's'
-** to a buffer (because 's' is read-only), changes the dot to the
-** current locale radix mark, and tries to convert again.
-*/
-static const char *l_str2d (const char *s, lua_Number *result) {
-  const char *endptr;
-  const char *pmode = strpbrk(s, ".xXnNbB");
-  int mode = pmode ? ltolower(cast_uchar(*pmode)) : 0;
-  if (mode == 'n')  /* reject 'inf' and 'nan' */
-    return NULL;
-  endptr = l_str2dloc(s, result, mode);  /* try to convert */
-  if (endptr == NULL) {  /* failed? may be a different locale */
-    char buff[L_MAXLENNUM + 1];
-    const char *pdot = strchr(s, '.');
-    if (strlen(s) > L_MAXLENNUM || pdot == NULL)
-      return NULL;  /* string too long or no dot; fail */
-    strcpy(buff, s);  /* copy string to buffer */
-    buff[pdot - s] = lua_getlocaledecpoint();  /* correct decimal point */
-    endptr = l_str2dloc(buff, result, mode);  /* try again */
-    if (endptr != NULL)
-      endptr = s + (endptr - buff);  /* make relative to 's' */
-  }
-  return endptr;
-}
-
-
-#define MAXBY10		cast(lua_Unsigned, LUA_MAXINTEGER / 10)
-#define MAXLASTD	cast_int(LUA_MAXINTEGER % 10)
-
-static const char *l_str2int (const char *s, lua_Integer *result) {
-  lua_Unsigned a = 0;
-  int empty = 1;
-  int neg;
-  while (lisspace(cast_uchar(*s))) s++;  /* skip initial spaces */
-  neg = isneg(&s);
-  if (s[0] == '0' &&
-      (s[1] == 'x' || s[1] == 'X')) {  /* hex? */
-    s += 2;  /* skip '0x' */
-    for (; lisxdigit(cast_uchar(*s)); s++) {
-      a = a * 16 + luaO_hexavalue(*s);
-      empty = 0;
-    }
-  }
-  else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) { /* binary */
-    s += 2;
-    for (; *s == '0' || *s == '1'; s++) {
-      a = a * 2 + (*s == '0' ? 0 : 1);
-      empty = 0;
-    }
-  }
-  else {  /* decimal */
-    for (; lisdigit(cast_uchar(*s)); s++) {
-      int d = *s - '0';
-      if (a >= MAXBY10 && (a > MAXBY10 || d > MAXLASTD + neg))  /* overflow? */
-        return NULL;  /* do not accept it (as integer) */
-      a = a * 10 + d;
-      empty = 0;
-    }
-  }
-  while (lisspace(cast_uchar(*s))) s++;  /* skip trailing spaces */
-  if (empty || *s != '\0') return NULL;  /* something wrong in the numeral */
-  else {
-    *result = l_castU2S((neg) ? 0u - a : a);
-    return s;
-  }
+  if (digits == 0) return NULL;
+  *bits = (whole << 16) + cast(unsigned int, (part << 16) / scale);
+  return s;
 }
 
 
 size_t luaO_str2num (const char *s, TValue *o) {
-  lua_Integer i; lua_Number n;
-  const char *e;
-  if ((e = l_str2int(s, &i)) != NULL) {  /* try as an integer */
-    setivalue(o, i);
+  const char *e = s;
+  unsigned int bits;
+  int neg = 0;
+  while (lisspace(cast_uchar(*e))) e++;
+  if (*e == '-') { e++; neg = 1; }
+  else if (*e == '+') e++;
+  if (e[0] == '0' && (e[1] == 'x' || e[1] == 'X'))
+    e = readdigits(e + 2, 16, &bits);
+  else if (e[0] == '0' && (e[1] == 'b' || e[1] == 'B'))
+    e = readdigits(e + 2, 2, &bits);
+  else {
+    const char *digits = e;
+    e = readdigits(e, 10, &bits);
+    if (e != NULL && (*e == 'e' || *e == 'E')) {
+      const char *exponent = e + 1 + (e[1] == '-' || e[1] == '+');
+      if (!lisdigit(cast_uchar(*exponent))) return 0;
+      bits = cast(unsigned int, fix_fromdouble(strtod(digits, NULL)));
+      for (e = exponent; lisdigit(cast_uchar(*e)); e++) ;
+    }
   }
-  else if ((e = l_str2d(s, &n)) != NULL) {  /* else try as a float */
-    setfltvalue(o, n);
-  }
-  else
-    return 0;  /* conversion failed */
-  return (e - s) + 1;  /* success; return string size */
+  if (e == NULL) return 0;
+  while (lisspace(cast_uchar(*e))) e++;
+  if (*e != '\0') return 0;
+  setfixvalue(o, cast(lua_Fixed, neg ? 0u - bits : bits));
+  return (e - s) + 1;
 }
 
 
@@ -491,38 +208,31 @@ int luaO_utf8esc (char *buff, unsigned long x) {
 
 
 /* maximum length of the conversion of a number to a string */
-#define MAXNUMBER2STR	50
+#define MAXNUMBER2STR	16
 
 
-/*
-** Convert a number object to a string
-*/
 void luaO_tostring (lua_State *L, StkId obj) {
   char buff[MAXNUMBER2STR];
-  size_t len;
-  lua_assert(ttisnumber(obj));
-  if (ttisinteger(obj))
-    len = lua_integer2str(buff, sizeof(buff), ivalue(obj));
-  else {
-    /* PICO-8 shows whole numbers bare and fractions to at most 4 places */
-    const double n = (double)fltvalue(obj);
-    if (n != n || n - n != 0)
-      len = lua_number2str(buff, sizeof(buff), fltvalue(obj));
-    else if (n == floor(n) && n > -2147483648.0 && n < 2147483648.0)
-      len = snprintf(buff, sizeof(buff), "%d", (int)n);
-    else {
-      /* four places rounded from the 16 fraction bits, held at .9999 so 0x7fff.ffff never shows as 32768 */
-      const long long bits = (long long)floor(fabs(n) * 65536.0);
-      long long digits = ((bits & 0xffff) * 10000 + 32768) >> 16;
-      if (digits > 9999) digits = 9999;
-      len = snprintf(buff, sizeof(buff), "%s%lld.%04lld", n < 0 ? "-" : "", bits >> 16, digits);
-      while (len > 0 && buff[len - 1] == '0') len--;
-      if (len > 0 && buff[len - 1] == '.') len--;
-      buff[len] = '\0';
-      if (strcmp(buff, "-0") == 0) { buff[0] = '0'; buff[1] = '\0'; len = 1; }
-    }
+  char *end = buff + sizeof(buff), *at = end;
+  const lua_Fixed value = fixvalue(obj);
+  const unsigned long long scaled = (unsigned long long)fix_size(value) * 10000;
+  const unsigned int rest = cast(unsigned int, scaled & 0xffff);
+  unsigned int number = cast(unsigned int, scaled >> 16);
+  unsigned int whole, part;
+  number += rest > 0x8000 || (rest == 0x8000 && (number & 1));
+  if (((fix_size(value) + 6) & 0xffff) <= 12)
+    number = ((fix_size(value) + 6) >> 16) * 10000;
+  whole = number / 10000;
+  part = number % 10000;
+  if (part != 0) {
+    int digits = 4;
+    for (; part % 10 == 0; part /= 10) digits--;
+    for (; digits > 0; digits--, part /= 10) *--at = cast(char, '0' + part % 10);
+    *--at = '.';
   }
-  setsvalue2s(L, obj, luaS_newlstr(L, buff, len));
+  do { *--at = cast(char, '0' + whole % 10); } while ((whole /= 10) != 0);
+  if (value < 0) *--at = '-';
+  setsvalue2s(L, obj, luaS_newlstr(L, at, end - at));
 }
 
 

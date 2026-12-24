@@ -22,35 +22,10 @@ void Loader::fixLine(std::string& line)
 
 int Loader::valueForHexDigit(char c)
 {
-  int v = (c >= 'A') ? (c >= 'a') ? (c - 'a' + 10) : (c - 'A' + 10) : (c - '0');
-  assert(v >= 0 && v <= 0xf);
-  return v;
-}
-
-color_t Loader::colorFromDigit(char d)
-{
-  return static_cast<color_t>(valueForHexDigit(d));
-}
-
-sprite_index_t Loader::spriteIndexFromString(const char* c)
-{
-  int h = valueForHexDigit(c[0]);
-  int l = valueForHexDigit(c[1]);
-  return (h << 4) | l;
-}
-
-uint8_t Loader::valueForUint8(const char* c)
-{
-  int h = valueForHexDigit(c[0]);
-  int l = valueForHexDigit(c[1]);
-  return (h << 4) | l;
-}
-
-retro8::sprite_flags_t Loader::spriteFlagsFromString(const char* c)
-{
-  int h = valueForHexDigit(c[0]);
-  int l = valueForHexDigit(c[1]);
-  return (h << 4) | l;
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  c |= 0x20;
+  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0;
 }
 
 bool Loader::isPngCartridge(const std::string& path)
@@ -196,166 +171,133 @@ bool Loader::loadRaw(const std::string& data, Machine& dest)
   return load(loadLines(stream), dest);
 }
 
+void Loader::readBytes(const std::string& line, size_t from, uint8_t* dest, size_t count, bool lowFirst)
+{
+  for (size_t i = 0; i < count && from + i * 2 < line.length(); ++i)
+  {
+    const int first = valueForHexDigit(line[from + i * 2]);
+    const int second = from + i * 2 + 1 < line.length() ? valueForHexDigit(line[from + i * 2 + 1]) : 0;
+    dest[i] = uint8_t(lowFirst ? first | (second << 4) : (first << 4) | second);
+  }
+}
+
 bool Loader::load(const std::vector<std::string>& lines, Machine& m)
-{ 
-  enum class State { HEADER, CODE, GFX, GFF, LABEL, MAP, SFX, MUSIC };
+{
+  enum class State { CODE, GFX, GFF, MAP, SFX, MUSIC, IGNORED };
+  static const struct { const char* name; State state; } SECTIONS[] = {
+    { "__lua__", State::CODE }, { "__gfx__", State::GFX }, { "__gff__", State::GFF }, { "__map__", State::MAP },
+    { "__sfx__", State::SFX }, { "__music__", State::MUSIC }, { "__label__", State::IGNORED }
+  };
 
-  State state = State::HEADER;
-
-  //TODO: not efficient but for now it's fine
+  State state = State::IGNORED;
   std::stringstream code;
+  uint8_t* memory = m.memory().base();
+  size_t rows[size_t(State::IGNORED) + 1] = {};
 
-  coord_t sy = 0, my = 0, fy = 0, snd = 0, msc = 0;
-
-  static constexpr size_t DIGITS_PER_PIXEL_ROW = 128;
-  static constexpr size_t BYTES_PER_GFX_ROW = DIGITS_PER_PIXEL_ROW / 2;
-
-  static constexpr size_t DIGITS_PER_MAP_ROW = 256;
-  static constexpr size_t DIGITS_PER_SPRITE_FLAGS_ROW = 128*2;
-
-  static constexpr size_t DIGITS_PER_SOUND = 168;
-  static constexpr size_t DIGITS_PER_MUSIC_PATTERN = 2 + 1 + 8;
-
+#if SOUND_ENABLED
+  for (size_t i = 0; i < sfx::MUSIC_COUNT * 4; ++i)
+    memory[address::MUSIC + i] = uint8_t(0x41 + i % 4);
+  for (size_t i = 0; i < sfx::SOUND_COUNT; ++i)
+    m.memory().sound(i)->speed = i ? 16 : 1;
+#endif
 
   for (auto& line : lines)
   {
-    /* change state according to */
-    if (line == "__lua__")
-      state = State::CODE;
-    else if (line == "__gfx__")
-      state = State::GFX;
-    else if (line == "__gff__")
-      state = State::GFF;
-    else if (line == "__label__")
-      state = State::LABEL;
-    else if (line == "__map__")
-      state = State::MAP;
-    else if (line == "__sfx__")
-      state = State::SFX;
-    else if (line == "__music__")
+    bool header = false;
+    if (line.length() > 4 && line.compare(0, 2, "__") == 0 && line.compare(line.length() - 2, 2, "__") == 0)
     {
-      /* patterns the cart leaves out are empty, with every channel switched off */
-#if SOUND_ENABLED
-      for (size_t i = 0; i < sfx::MUSIC_COUNT; ++i)
-        for (sfx::channel_index_t c = 0; c < sfx::APU::CHANNEL_COUNT; ++c)
-          m.memory().music(i)->setSound(c, 0x41 + c);
-#endif
-      state = State::MUSIC;
+      for (const auto& section : SECTIONS)
+        if (line == section.name)
+        {
+          state = section.state;
+          header = true;
+        }
+      if (!header && (state != State::CODE || line.compare(0, 7, "__meta:") == 0))
+      {
+        state = State::IGNORED;
+        header = true;
+      }
     }
-    else if (line.empty()) /* skip empty lines */
+    if (header)
       continue;
-    /*else if (std::all_of(line.begin(), line.end(), [](char c) { return std::isspace(c); }))
-      continue;*/
-    else
+
+    if (state == State::CODE)
     {
-      switch (state)
-      {
-      case State::CODE:
-        if (line.compare(0, 9, "#include ") == 0)
-          include(line.substr(9), code, 0);
-        else
-          code << line << std::endl;
-        break;
+      if (line.compare(0, 9, "#include ") == 0)
+        include(line.substr(9), code, 0);
+      else
+        code << line << '\n';
+      continue;
+    }
+    if (line.empty())
+      continue;
 
-      case State::GFX:
-        assert(line.length() == DIGITS_PER_PIXEL_ROW);
-        for (coord_t x = 0; x < BYTES_PER_GFX_ROW; ++x)
-        {
-          const char* pair = line.c_str() + x * 2;
-          auto* dest = m.memory().as<gfx::color_byte_t>(address::SPRITE_SHEET + sy * BYTES_PER_GFX_ROW + x);
+    const size_t row = rows[size_t(state)]++;
+    switch (state)
+    {
+    case State::GFX:
+      if (row < gfx::SPRITE_SHEET_HEIGHT)
+        readBytes(line, 0, memory + address::SPRITE_SHEET + row * 64, 64, true);
+      break;
 
-          dest->setBoth(colorFromDigit(pair[0]), colorFromDigit(pair[1]));
-        }
+    case State::MAP:
+      if (row < 64)
+        readBytes(line, 0, reinterpret_cast<uint8_t*>(m.memory().spriteInTileMap(0, coord_t(row))), gfx::TILE_MAP_WIDTH);
+      break;
 
-        ++sy;
-        break;
+    case State::GFF:
+      if (row < 2)
+        readBytes(line, 0, memory + address::SPRITE_FLAGS + row * 128, 128);
+      break;
 
-      case State::MAP:
-      {
-        assert(line.length() == DIGITS_PER_MAP_ROW);
-        for (coord_t x = 0; x < gfx::TILE_MAP_WIDTH; ++x)
-        {
-          const char* index = line.c_str() + x * 2;
-          sprite_index_t sindex = spriteIndexFromString(index);
-          *m.memory().spriteInTileMap(x, my) = sindex;
-        }
-        ++my;
-        break;
-      }
-      case State::GFF:
-      {
-        assert(line.length() == DIGITS_PER_SPRITE_FLAGS_ROW);
-        for (coord_t x = 0; x < DIGITS_PER_SPRITE_FLAGS_ROW/2; ++x)
-        {
-          const char* sflags = line.c_str() + x * 2;
-          sprite_flags_t flags = spriteFlagsFromString(sflags);
-          *m.memory().spriteFlagsFor(128*fy + x) = flags;
-        }
-        ++fy;
-        break;
-      }
 #if SOUND_ENABLED
-      case State::SFX:
-      {
-        assert(line.length() == DIGITS_PER_SOUND);
-        const char* p = line.c_str();
-
-        sfx::Sound* sound = m.memory().sound(snd);
-        sound->flags = valueForUint8(p);
-        sound->speed = valueForUint8(p+2);
-        sound->loopStart = valueForUint8(p+4);
-        sound->loopEnd = valueForUint8(p+6);
-
-        p = p + 8;
-
-        for (size_t i = 0; i < sound->samples.size(); ++i)
-        {
-          const char* s = p + (i * 5);
-          
-          auto& sample = sound->samples[i];
-          
-          sample.setPitch(valueForUint8(s));
-          /* waveforms 8 to f play sfx 0 to 7 as the instrument */
-          const int waveform = valueForHexDigit(s[2]);
-          sample.setWaveform(sfx::Waveform(waveform & 7));
-          sample.setCustom(waveform & 8);
-          sample.setVolume(valueForHexDigit(s[3]));
-          sample.setEffect(sfx::Effect(valueForHexDigit(s[4])));
-        }
-
-        ++snd;
+    case State::SFX:
+    {
+      if (row >= sfx::SOUND_COUNT)
         break;
 
-      }
-      case State::MUSIC:
+      sfx::Sound* sound = m.memory().sound(row);
+      uint8_t settings[4] = {};
+      readBytes(line, 0, settings, 4);
+      sound->flags = settings[0];
+      sound->speed = settings[1];
+      sound->loopStart = settings[2];
+      sound->loopEnd = settings[3];
+
+      for (size_t i = 0; i < sound->samples.size() && 8 + i * 5 + 5 <= line.length(); ++i)
       {
-        const char* p = line.c_str();
+        const size_t at = 8 + i * 5;
+        uint8_t pitch = 0;
+        readBytes(line, at, &pitch, 1);
 
-        if (!line.empty())
-        {
-          sfx::Music* music = m.memory().music(msc);
-
-          /* XX AABBCCDD, where a channel byte of 0x40 or more is switched off */
-          uint8_t flags = valueForUint8(p);
-
-          for (sfx::channel_index_t i = 0; i < sfx::APU::CHANNEL_COUNT; ++i)
-            music->setSound(i, valueForUint8(p + 3 + 2 * i));
-
-          /* bit n of the flags is bit 7 of byte n: loop start, loop back, stop, and a fourth that carts may use for data */
-          uint8_t* bytes = m.memory().base() + address::MUSIC + msc * sizeof(sfx::Music);
-          for (int i = 0; i < 4; ++i)
-            if (flags & (1 << i))
-              bytes[i] |= 0x80;
-
-          ++msc;
-
-        }
-        
-        break;
+        auto& sample = sound->samples[i];
+        sample.setPitch(pitch);
+        /* waveforms 8 to f play sfx 0 to 7 as the instrument */
+        const int waveform = valueForHexDigit(line[at + 2]);
+        sample.setWaveform(sfx::Waveform(waveform & 7));
+        sample.setCustom(waveform & 8);
+        sample.setVolume(valueForHexDigit(line[at + 3]));
+        sample.setEffect(sfx::Effect(valueForHexDigit(line[at + 4])));
       }
+      break;
+    }
+
+    case State::MUSIC:
+    {
+      if (row >= sfx::MUSIC_COUNT)
+        break;
+
+      uint8_t flags = 0, *bytes = memory + address::MUSIC + row * 4;
+      readBytes(line, 0, &flags, 1);
+      readBytes(line, 3, bytes, 4);
+      for (int i = 0; i < 4; ++i)
+        bytes[i] = uint8_t((bytes[i] & 0x7f) | ((flags >> i) & 1) << 7);
+      break;
+    }
 #endif
-      }
 
+    default:
+      break;
     }
   }
 

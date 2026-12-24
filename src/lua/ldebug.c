@@ -22,6 +22,7 @@
 #include "ldo.h"
 #include "lfunc.h"
 #include "lobject.h"
+#include "lp8lib.h"
 #include "lopcodes.h"
 #include "lstate.h"
 #include "lstring.h"
@@ -657,8 +658,8 @@ l_noret luaG_runerror (lua_State *L, const char *fmt, ...) {
   va_start(argp, fmt);
   msg = luaO_pushvfstring(L, fmt, argp);  /* format message */
   va_end(argp);
-  if (isLua(ci))  /* if Lua function, add source:line information */
-    luaG_addinfo(L, msg, ci_func(ci)->p->source, currentline(ci));
+  (void)msg;
+  luaP8_errorline = isLua(ci) ? currentline(ci) : 0;
   luaG_errormsg(L);
 }
 

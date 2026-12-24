@@ -22,6 +22,7 @@ namespace retro8
     DOWN    = 0x0008,
     ACTION1 = 0x0010,
     ACTION2 = 0x0020,
+    PAUSE   = 0x0040,
   };
 
   static constexpr size_t BUTTON_COUNT = 6;
@@ -42,7 +43,6 @@ namespace retro8
     point_t(coord_t x_, coord_t y_): x(x_), y(y_) { }
   };
 
-  static constexpr coord_t TEXT_LINE_HEIGHT = 6;
 }
 
 #define RASTERIZE_PIXEL_PAIR(machine, dest, pixels) do { \

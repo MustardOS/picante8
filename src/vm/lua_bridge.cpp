@@ -1,9 +1,11 @@
 #include "lua_bridge.h"
+#include "menu.h"
 
 #include "machine.h"
 #include "lua/lua.hpp"
 extern "C" {
 #include "lua/eris.h"
+#include "lua/lp8lib.h"
 }
 #include "gen/lua_api.h"
 #include "io/cart.h"
@@ -27,34 +29,55 @@ using namespace retro8;
 
 using real_t = double;
 
-/* a colour argument becomes the pen (both nibbles, the high one is the fillp colour); without one the pen is used */
-static color_t drawColor(lua_State* L, int index)
+static inline bool given(lua_State* L, int index) { return lua_gettop(L) >= index; }
+
+static inline int whole(lua_State* L, int index, int missing = 0)
+{
+  return given(L, index) ? lua_tofixed(L, index) >> 16 : missing;
+}
+
+static inline uint32_t bits(lua_State* L, int index)
+{
+  return uint32_t(lua_tofixed(L, index));
+}
+
+static color_t drawColor(lua_State* L, int index, bool* inverted = nullptr)
 {
   auto* pen = machine->memory().penColor();
 
-  if (lua_gettop(L) >= index && !lua_isnil(L, index))
-    pen->value = uint8_t((int)lua_tonumber(L, index) & 0xff);
+  if (given(L, index))
+  {
+    const uint32_t value = bits(L, index);
+    uint8_t* ram = machine->memory().base();
+    pen->value = uint8_t(value >> 16);
+
+    if ((value & 0x10000000) && (ram[0x5f34] & 0x01))
+    {
+      uint8_t* fill = ram + retro8::address::FILL_PATTERN;
+      fill[0] = uint8_t(value);
+      fill[1] = uint8_t(value >> 8);
+      fill[2] = uint8_t(((value >> 24) & 1) | ((value >> 24) & 2) | ((value >> 24) & 4));
+    }
+    if (inverted)
+      *inverted = (ram[0x5f34] & 0x02) && (value & 0x18000000) == 0x18000000;
+  }
 
   return color_t(pen->value);
 }
 
 int pset(lua_State* L)
 {
-  int x = lua_tonumber(L, 1);
-  int y = lua_tonumber(L, 2);
-
-  machine->fill(x, y, drawColor(L, 3));
-
+  machine->pset(whole(L, 1), whole(L, 2), drawColor(L, 3));
   return 0;
 }
 
 int pget(lua_State* L)
 {
-  int x = lua_tonumber(L, 1);
-  int y = lua_tonumber(L, 2);
+  const auto* camera = machine->memory().camera();
+  const int x = whole(L, 1), y = whole(L, 2);
 
   /* off the screen gives 0, or the value at 0x5f5b when bit 4 of 0x5f36 is set */
-  if (x < 0 || y < 0 || x > 127 || y > 127)
+  if (((x - camera->x()) | (y - camera->y())) & ~127)
   {
     const uint8_t* base = machine->memory().base();
     lua_pushinteger(L, (base[address::DRAW_FLAGS] & 0x10) ? base[0x5f5b] : 0);
@@ -68,65 +91,66 @@ int pget(lua_State* L)
 
 int color(lua_State* L)
 {
-  auto* pen = machine->memory().penColor();
-  const int previous = pen->value;
-  const int c = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : 6;
+  const int previous = machine->memory().penColor()->value;
 
-  pen->value = uint8_t(c & 0xff);
+  if (!given(L, 1))
+    machine->memory().penColor()->value = 6;
+  else
+    drawColor(L, 1);
 
   lua_pushinteger(L, previous);
   return 1;
 }
 
-/* line() forgets the last end point, line(x1, y1, [col]) carries on from it */
-static bool lineValid = false;
-static int lineX = 0, lineY = 0;
-
 int line(lua_State* L)
 {
-  if (!lua_isnumber(L, 1))
+  uint8_t* ram = machine->memory().base();
+  int16_t* last = reinterpret_cast<int16_t*>(ram + 0x5f3c);
+
+  if (lua_gettop(L) < 2)
   {
-    lineValid = false;
+    drawColor(L, 1);
+    ram[0x5f35] = 1;
     return 0;
   }
 
-  if (!lua_isnumber(L, 4))
+  int x0 = last[0], y0 = last[1], x1, y1;
+  bool joined = true;
+  color_t color;
+
+  if (!given(L, 4))
   {
-    const int x1 = lua_tonumber(L, 1), y1 = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : 0;
-    const color_t color = drawColor(L, 3);
-    if (lineValid)
-      machine->line(lineX, lineY, x1, y1, color);
-    lineX = x1;
-    lineY = y1;
-    lineValid = true;
-    return 0;
+    x1 = whole(L, 1);
+    y1 = whole(L, 2);
+    color = drawColor(L, 3);
+    joined = !(ram[0x5f35] & 1);
+  }
+  else
+  {
+    x0 = whole(L, 1);
+    y0 = whole(L, 2);
+    x1 = whole(L, 3);
+    y1 = whole(L, 4);
+    color = drawColor(L, 5);
   }
 
-  int x0 = lua_tonumber(L, 1);
-  int y0 = lua_tonumber(L, 2);
-  int x1 = lua_tonumber(L, 3);
-  int y1 = lua_tonumber(L, 4);
-
-  machine->line(x0, y0, x1, y1, drawColor(L, 5));
-  lineX = x1;
-  lineY = y1;
-  lineValid = true;
-
+  if (joined)
+    machine->line(x0, y0, x1, y1, color);
+  last[0] = int16_t(x1);
+  last[1] = int16_t(y1);
+  ram[0x5f35] = 0;
   return 0;
 }
 
-/* fillp(p): the 16 pattern bits are the integer part, 0x0.8 makes set bits transparent */
 int fillp(lua_State* L)
 {
   uint8_t* fill = machine->memory().base() + retro8::address::FILL_PATTERN;
-  const double previous = (int16_t)(fill[0] | (fill[1] << 8)) + ((fill[2] & 1) ? 0.5 : 0.0);
-  const double value = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0.0;
-  const double whole = std::floor(value);
-  const int pattern = (int)(int64_t)whole & 0xffff;
+  const double previous = (int16_t)(fill[0] | (fill[1] << 8)) + ((fill[2] & 1) ? 0.5 : 0.0) + ((fill[2] & 2) ? 0.25 : 0.0);
+  const uint32_t value = bits(L, 1);
 
-  fill[0] = uint8_t(pattern & 0xff);
-  fill[1] = uint8_t(pattern >> 8);
-  fill[2] = (value - whole) >= 0.5 ? 1 : 0;
+  fill[0] = uint8_t(value >> 16);
+  fill[1] = uint8_t(value >> 24);
+  fill[2] = uint8_t(((value >> 15) & 1) | ((value >> 13) & 2) | ((value >> 11) & 4));
 
   lua_pushnumber(L, previous);
   return 1;
@@ -134,82 +158,92 @@ int fillp(lua_State* L)
 
 int rect(lua_State* L)
 {
-  int x0 = lua_tonumber(L, 1);
-  int y0 = lua_tonumber(L, 2);
-  int x1 = lua_tonumber(L, 3);
-  int y1 = lua_tonumber(L, 4);
-
-  machine->rect(x0, y0, x1, y1, drawColor(L, 5));
-
+  machine->rect(whole(L, 1), whole(L, 2), whole(L, 3), whole(L, 4), drawColor(L, 5));
   return 0;
 }
 
-// TODO: fill pattern on filled shaped
 int rectfill(lua_State* L)
 {
-  int x0 = lua_tonumber(L, 1);
-  int y0 = lua_tonumber(L, 2);
-  int x1 = lua_tonumber(L, 3);
-  int y1 = lua_tonumber(L, 4);
-
-  machine->rectfill(x0, y0, x1, y1, drawColor(L, 5));
-
+  bool inverted = false;
+  const color_t color = drawColor(L, 5, &inverted);
+  machine->rectfill(whole(L, 1), whole(L, 2), whole(L, 3), whole(L, 4), color, inverted);
   return 0;
 }
 
 int circ(lua_State* L)
 {
-  int x = lua_tonumber(L, 1);
-  int y = lua_tonumber(L, 2);
-  int r = lua_gettop(L) >= 3 ? lua_tonumber(L, 3) : 4;
-
-  machine->circ(x, y, r, drawColor(L, 4));
-
+  const int x = whole(L, 1), y = whole(L, 2);
+  machine->circ(x, y, x, y, whole(L, 3, 4), drawColor(L, 4));
   return 0;
 }
 
 int circfill(lua_State* L)
 {
-  int x = lua_tonumber(L, 1);
-  int y = lua_tonumber(L, 2);
-  int r = lua_gettop(L) >= 3 ? lua_tonumber(L, 3) : 4;
-
-  /* colour bits 0x1800 draw everything outside the circle when 0x5f34 has bit 1 set */
-  const bool inverted = (machine->memory().base()[0x5f34] & 0x02) && lua_isnumber(L, 4) && ((int)(int64_t)lua_tonumber(L, 4) & 0x1800) == 0x1800;
-
-  machine->circfill(x, y, r, drawColor(L, 4), inverted);
-
+  bool inverted = false;
+  const int x = whole(L, 1), y = whole(L, 2);
+  const color_t color = drawColor(L, 4, &inverted);
+  machine->circfill(x, y, x, y, whole(L, 3, 4), color, inverted);
   return 0;
 }
 
+int oval(lua_State* L)
+{
+  machine->oval(whole(L, 1), whole(L, 2), whole(L, 3), whole(L, 4), drawColor(L, 5));
+  return 0;
+}
+
+int ovalfill(lua_State* L)
+{
+  bool inverted = false;
+  const color_t color = drawColor(L, 5, &inverted);
+  machine->ovalfill(whole(L, 1), whole(L, 2), whole(L, 3), whole(L, 4), color, inverted);
+  return 0;
+}
+
+static int roundRect(lua_State* L, bool filled)
+{
+  const int x = whole(L, 1), y = whole(L, 2), w = whole(L, 3), h = whole(L, 4);
+  if (w < 1 || h < 1)
+    return 0;
+
+  const color_t color = drawColor(L, 6);
+  const int r = std::max(0, std::min(whole(L, 5), (std::min(w, h) - 1) / 2));
+  const int x0 = x + r, y0 = y + r, x1 = x + w - 1 - r, y1 = y + h - 1 - r;
+
+  if (filled)
+  {
+    machine->circfill(x0, y0, x1, y1, r, color);
+    machine->rectfill(x, y0, x + w - 1, y1, color);
+    return 0;
+  }
+
+  machine->circ(x0, y0, x1, y1, r, color);
+  machine->line(x0, y, x1, y, color);
+  machine->line(x0, y + h - 1, x1, y + h - 1, color);
+  machine->line(x, y0, x, y1, color);
+  machine->line(x + w - 1, y0, x + w - 1, y1, color);
+  return 0;
+}
+
+int rrect(lua_State* L) { return roundRect(L, false); }
+int rrectfill(lua_State* L) { return roundRect(L, true); }
+
 int cls(lua_State* L)
 {
-  int c = lua_gettop(L) == 1 ? lua_tonumber(L, -1) : 0;
-
-  machine->cls(color_t(c));
+  machine->cls(color_t(whole(L, 1) & 0x0f));
 
   return 0;
 }
 
 int spr(lua_State* L)
 {
-  const int args = lua_gettop(L);
-  const int idx = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : 0;
-  const int x = lua_isnumber(L, 2) ? (int)std::floor(lua_tonumber(L, 2)) : 0;
-  const int y = lua_isnumber(L, 3) ? (int)std::floor(lua_tonumber(L, 3)) : 0;
+  const int idx = whole(L, 1), x = whole(L, 2), y = whole(L, 3);
 
   if (idx < 0 || idx > 255)
     return 0;
 
-  if (args > 3)
-  {
-    const real_t w = lua_isnumber(L, 4) ? lua_tonumber(L, 4) : 1.0;
-    const real_t h = lua_isnumber(L, 5) ? lua_tonumber(L, 5) : 1.0;
-    const bool fx = lua_toboolean(L, 6);
-    const bool fy = lua_toboolean(L, 7);
-
-    machine->spr(idx, x, y, w, h, fx, fy);
-  }
+  if (lua_gettop(L) > 3)
+    machine->spr(idx, x, y, float(lua_tonumber(L, 4)), given(L, 5) ? float(lua_tonumber(L, 5)) : 1.0f, lua_toboolean(L, 6), lua_toboolean(L, 7));
   else
     machine->spr(idx, x, y);
 
@@ -218,8 +252,7 @@ int spr(lua_State* L)
 
 int sget(lua_State* L)
 {
-  const int x = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : 0;
-  const int y = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : 0;
+  const int x = whole(L, 1), y = whole(L, 2);
 
   /* outside the sheet gives 0, or the value at 0x5f59 when bit 4 of 0x5f36 is set */
   if (x < 0 || y < 0 || x >= 128 || y >= 128)
@@ -235,9 +268,8 @@ int sget(lua_State* L)
 
 int sset(lua_State* L)
 {
-  const int x = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : 0;
-  const int y = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : 0;
-  color_t c = lua_gettop(L) >= 3 ? color_t((int)lua_tonumber(L, 3) & 0x0f) : machine->memory().penColor()->low();
+  const int x = whole(L, 1), y = whole(L, 2);
+  const color_t c = given(L, 3) ? color_t(whole(L, 3) & 0x0f) : machine->memory().penColor()->low();
 
   if (x >= 0 && y >= 0 && x < 128 && y < 128)
     machine->memory().spriteSheet(x, y)->set(x, c);
@@ -246,22 +278,6 @@ int sset(lua_State* L)
 }
 
 /* tline draws a line of map pixels, stepping (mdx, mdy) tiles per pixel */
-/* PICO-8 lets carts index a string to read one character, s[i] */
-static int string_index(lua_State* L)
-{
-  if (!lua_isnumber(L, 2))
-    return 0;
-
-  size_t length = 0;
-  const char* text = lua_tolstring(L, 1, &length);
-  const lua_Integer i = (lua_Integer)std::floor(lua_tonumber(L, 2));
-  if (i < 1 || i > (lua_Integer)length)
-    return 0;
-
-  lua_pushlstring(L, text + i - 1, 1);
-  return 1;
-}
-
 static int set_fps(lua_State* L)
 {
   machine->code().setFps(lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : 30);
@@ -269,65 +285,26 @@ static int set_fps(lua_State* L)
 }
 
 /* tline(n) sets how many fraction bits the map coordinates carry, 13 by default for tiles and 16 for pixels */
-static int tlineBits = 13;
+int lua::tlineBits = 13;
 
 /* tline draws a line of map pixels, stepping (mdx, mdy) per pixel; 0x5f38 and 0x5f39 wrap the map coordinates by masking them
  * with the value less 0x0.0001, and 0x5f3a and 0x5f3b then offset them, all in tiles */
 int tline(lua_State* L)
 {
-  if (lua_gettop(L) == 1)
+  if (lua_gettop(L) <= 1)
   {
-    tlineBits = (int)lua_tonumber(L, 1);
-    return 0;
+    lua_pushinteger(L, lua::tlineBits);
+    if (lua_gettop(L) == 2)
+      lua::tlineBits = whole(L, 1) ? whole(L, 1) : 13;
+    return 1;
   }
 
-  const double scale = std::ldexp(1.0, 13 - tlineBits);
-  const int x0 = (int)std::floor(luaL_optnumber(L, 1, 0));
-  const int y0 = (int)std::floor(luaL_optnumber(L, 2, 0));
-  const int x1 = (int)std::floor(luaL_optnumber(L, 3, 0));
-  const int y1 = (int)std::floor(luaL_optnumber(L, 4, 0));
-  double mx = luaL_optnumber(L, 5, 0) * scale;
-  double my = luaL_optnumber(L, 6, 0) * scale;
-  const double mdx = lua_isnumber(L, 7) ? lua_tonumber(L, 7) * scale : 0.125;
-  const double mdy = lua_isnumber(L, 8) ? lua_tonumber(L, 8) * scale : 0;
-  const int layers = (int)luaL_optnumber(L, 9, 0);
+  const auto coordinate = [&](int index, uint32_t missing) { return uint32_t(given(L, index) ? bits(L, index) : missing); };
 
-  const uint8_t* hw = machine->memory().base();
-  const uint32_t maskX = (uint32_t(hw[0x5f38]) << 16) - 1, maskY = (uint32_t(hw[0x5f39]) << 16) - 1;
-  const int offsetX = hw[0x5f3a], offsetY = hw[0x5f3b];
-
-  const gfx::palette_t* palette = machine->memory().paletteAt(gfx::DRAW_PALETTE_INDEX);
-  const int dx = x1 - x0, dy = y1 - y0;
-  const int steps = std::max(std::abs(dx), std::abs(dy));
-
-  for (int i = 0; i <= steps; ++i)
-  {
-    const int x = steps ? x0 + (int)std::lround((double)dx * i / steps) : x0;
-    const int y = steps ? y0 + (int)std::lround((double)dy * i / steps) : y0;
-    const uint32_t bx = (uint32_t)(int64_t)std::floor(mx * 65536.0) & maskX;
-    const uint32_t by = (uint32_t)(int64_t)std::floor(my * 65536.0) & maskY;
-    const int tx = (int)((int32_t)bx >> 16) + offsetX, ty = (int)((int32_t)by >> 16) + offsetY;
-
-    if (machine->memory().inMap(tx, ty))
-    {
-      const sprite_index_t sprite = *machine->memory().spriteInTileMap(tx, ty);
-      if (sprite != 0 && (!layers || (layers & *machine->memory().spriteFlagsFor(sprite)) != 0))
-      {
-        const int sx = (sprite % 16) * 8 + (int)((bx >> 13) & 7);
-        const int sy = (sprite / 16) * 8 + (int)((by >> 13) & 7);
-        const color_t color = machine->memory().spriteSheet(sx, sy)->get(sx);
-        if (!palette->transparent(color))
-          machine->pset(x, y, color);
-      }
-    }
-
-    mx += mdx;
-    my += mdy;
-  }
-
+  machine->tline(whole(L, 1), whole(L, 2), whole(L, 3), whole(L, 4), coordinate(5, 0), coordinate(6, 0), coordinate(7, 0x2000),
+    coordinate(8, 0), lua::tlineBits < 0 ? 13 : lua::tlineBits & 31, sprite_flags_t(whole(L, 9)));
   return 0;
 }
-
 
 static int pal_set(int c0, int c1, palette_index_t index)
 {
@@ -346,7 +323,7 @@ static int pal_set(int c0, int c1, palette_index_t index)
   const color_t c = color_t(c0 & 0x0f);
   if (index == gfx::SCREEN_PALETTE_INDEX)
   {
-    const int previous = palette->raw(c) & 0x8f;
+    const int previous = palette->raw(c);
     palette->setScreen(c, uint8_t(c1));
     return previous;
   }
@@ -361,9 +338,7 @@ int pal(lua_State* L)
 
   if (args == 0 || lua_isnil(L, 1))
   {
-    machine->memory().paletteAt(gfx::DRAW_PALETTE_INDEX)->reset();
-    machine->memory().paletteAt(gfx::SCREEN_PALETTE_INDEX)->resetScreen();
-    memset(machine->memory().base() + 0x5f60, 0, 16);
+    machine->memory().resetPalettes();
     return 0;
   }
 
@@ -375,7 +350,7 @@ int pal(lua_State* L)
     else if (index == (int)gfx::SCREEN_PALETTE_INDEX)
       machine->memory().paletteAt(gfx::SCREEN_PALETTE_INDEX)->resetScreen();
     else if (index == 2)
-      memset(machine->memory().base() + 0x5f60, 0, 16);
+      machine->memory().resetSecondary();
     return 0;
   }
 
@@ -394,7 +369,7 @@ int pal(lua_State* L)
   }
 
   const int c0 = (int)lua_tonumber(L, 1);
-  const int c1 = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : c0;
+  const int c1 = whole(L, 2);
   const palette_index_t index = lua_isnumber(L, 3) ? (palette_index_t)lua_tonumber(L, 3) : gfx::DRAW_PALETTE_INDEX;
 
   lua_pushinteger(L, pal_set(c0, c1, index));
@@ -410,17 +385,17 @@ int palt(lua_State* L)
     if (palette->transparent(color_t(i)))
       previous |= 0x8000 >> i;
 
-  if (lua_gettop(L) == 0 || lua_isnil(L, 1))
+  if (lua_gettop(L) == 0)
   {
     palette->resetTransparency();
-    lua_pushinteger(L, previous);
+    lua_pushinteger(L, int16_t(previous));
   }
   else if (lua_gettop(L) == 1)
   {
-    const int bits = (int)(int64_t)lua_tonumber(L, 1);
+    const int colours = whole(L, 1);
     for (int i = 0; i < 16; ++i)
-      palette->transparent(color_t(i), (bits & (0x8000 >> i)) != 0);
-    lua_pushinteger(L, previous);
+      palette->transparent(color_t(i), (colours & (0x8000 >> i)) != 0);
+    lua_pushinteger(L, int16_t(previous));
   }
   else
   {
@@ -442,8 +417,8 @@ namespace draw
       rect->reset();
     else
     {
-      int x0 = (int)lua_tonumber(L, 1), y0 = (int)luaL_optnumber(L, 2, 0);
-      int x1 = x0 + (int)luaL_optnumber(L, 3, 128), y1 = y0 + (int)luaL_optnumber(L, 4, 128);
+      int x0 = whole(L, 1), y0 = whole(L, 2);
+      int x1 = x0 + whole(L, 3, 128), y1 = y0 + whole(L, 4, 128);
 
       if (lua_toboolean(L, 5))
       {
@@ -455,8 +430,8 @@ namespace draw
 
       x0 = std::max(0, std::min(x0, (int)gfx::SCREEN_WIDTH));
       y0 = std::max(0, std::min(y0, (int)gfx::SCREEN_HEIGHT));
-      x1 = std::max(x0, std::min(x1, (int)gfx::SCREEN_WIDTH));
-      y1 = std::max(y0, std::min(y1, (int)gfx::SCREEN_HEIGHT));
+      x1 = std::max(0, std::min(x1, (int)gfx::SCREEN_WIDTH));
+      y1 = std::max(0, std::min(y1, (int)gfx::SCREEN_HEIGHT));
       rect->set(x0, y0, x1, y1);
     }
 
@@ -469,6 +444,13 @@ namespace draw
 }
 
 
+
+int reset(lua_State* L)
+{
+  machine->memory().resetDrawing();
+  lua::tlineBits = 13;
+  return 0;
+}
 
 int camera(lua_State* L)
 {
@@ -486,26 +468,17 @@ int camera(lua_State* L)
 
 int map(lua_State* L)
 {
-  coord_t cx = lua_tonumber(L, 1);
-  coord_t cy = lua_tonumber(L, 2);
-  coord_t x = lua_tonumber(L, 3);
-  coord_t y = lua_tonumber(L, 4);
-  amount_t cw = lua_gettop(L) >= 5 ? lua_tonumber(L, 5) : machine->memory().mapWidth();
-  amount_t ch = lua_gettop(L) >= 6 ? lua_tonumber(L, 6) : machine->memory().mapHeight();
-  sprite_flags_t layer = 0;
+  const int width = lua_isnoneornil(L, 5) ? machine->memory().mapWidth() : whole(L, 5);
+  const int height = lua_isnoneornil(L, 6) ? machine->memory().mapHeight() : whole(L, 6);
 
-  if (lua_gettop(L) == 7)
-    layer = lua_tonumber(L, 7);
-
-  machine->map(cx, cy, x, y, cw, ch, layer);
+  machine->map(whole(L, 1), whole(L, 2), whole(L, 3), whole(L, 4), width, height, sprite_flags_t(whole(L, 7)));
 
   return 0;
 }
 
 int mget(lua_State* L)
 {
-  int x = lua_tonumber(L, 1); //TODO: these are optional
-  int y = lua_tonumber(L, 2);
+  const int x = whole(L, 1), y = whole(L, 2);
 
   /* outside the map gives 0, or the value at 0x5f5a when bit 4 of 0x5f36 is set */
   uint8_t* base = machine->memory().base();
@@ -514,18 +487,15 @@ int mget(lua_State* L)
   if (machine->memory().inMap(x, y))
     index = *machine->memory().spriteInTileMap(x, y);
 
-  //printf("mget(%d, %d) = %d\n", x, y, index);
-
-  lua_pushnumber(L, index);
+  lua_pushinteger(L, index);
 
   return 1;
 }
 
 int mset(lua_State* L)
 {
-  int x = lua_tonumber(L, 1);
-  int y = lua_tonumber(L, 2);
-  retro8::sprite_index_t index = lua_tonumber(L, 3);
+  const int x = whole(L, 1), y = whole(L, 2);
+  const retro8::sprite_index_t index = sprite_index_t(whole(L, 3));
 
   if (machine->memory().inMap(x, y))
     *machine->memory().spriteInTileMap(x, y) = index;
@@ -533,15 +503,16 @@ int mset(lua_State* L)
   return 0;
 }
 
-static std::string print_text(lua_State* L)
+static const char* print_text(lua_State* L)
 {
   switch (lua_type(L, 1))
   {
   case LUA_TSTRING:
-  case LUA_TNUMBER: return lua_tostring(L, 1);
+  case LUA_TNUMBER: return nullptr;
   case LUA_TBOOLEAN: return lua_toboolean(L, 1) ? "true" : "false";
   case LUA_TTABLE: return "[table]";
   case LUA_TFUNCTION: return "[function]";
+  case LUA_TTHREAD: return "[thread]";
   default: return "[nil]";
   }
 }
@@ -553,59 +524,77 @@ static int print_continue(lua_State* L, int status, lua_KContext ctx)
   return print_step(L);
 }
 
+static int print_result(lua_State* L, const Machine::PrintState& state)
+{
+  if (state.waited)
+    return 0;
+  lua_pushinteger(L, state.right);
+  lua_pushinteger(L, state.lowest);
+  return 2;
+}
+
 /* the text and its PrintState sit on the stack, so a print that waits can carry on after the yield */
 static int print_step(lua_State* L)
 {
   size_t length = 0;
   const char* text = lua_tolstring(L, 1, &length);
+  if (lua_rawlen(L, 2) != sizeof(Machine::PrintState))
+    return 0;
+
   auto* state = static_cast<Machine::PrintState*>(lua_touserdata(L, 2));
-  const bool canWait = machine->code().isCartThread(L) && lua_isyieldable(L);
-  retro8::coord_t bottom = 0;
-
-  const retro8::coord_t right = machine->print(std::string(text, length), state->x, state->y, state->color, &bottom, canWait ? state : nullptr);
-
-  if (canWait && state->wait > 0)
+  if (!machine->print(*state, text, length, true))
   {
     machine->code().waitFrames(state->wait - 1);
     return lua_yieldk(L, 0, 0, print_continue);
   }
-
-  lua_pushinteger(L, right);
-  lua_pushinteger(L, bottom);
-  return 2;
+  return print_result(L, *state);
 }
 
-/* PICO-8 returns the right-most x the text reached, which carts use to centre it */
 int print(lua_State* L)
 {
-  const std::string text = print_text(L);
   const int args = lua_gettop(L);
+  if (args == 0)
+    return 0;
+
   auto* cursor = machine->memory().cursor();
-  retro8::color_t c = machine->memory().penColor()->low();
-  int x, y;
+  Machine::PrintState state;
 
   if (args >= 3)
   {
-    x = lua_tonumber(L, 2);
-    y = lua_tonumber(L, 3);
-    if (args >= 4 && lua_isnumber(L, 4))
-      c = static_cast<retro8::color_t>((int)lua_tonumber(L, 4) & 0x0f);
+    state.x = whole(L, 2);
+    state.y = whole(L, 3);
+    drawColor(L, 4);
   }
   else
   {
-    x = cursor->x();
-    y = cursor->y();
-    if (args == 2 && lua_isnumber(L, 2))
-      c = static_cast<retro8::color_t>((int)lua_tonumber(L, 2) & 0x0f);
+    state.x = cursor->x();
+    state.y = cursor->y();
+    state.scrolls = true;
+    drawColor(L, 2);
+  }
+  state.color = machine->memory().penColor()->value;
+
+  const char* name = print_text(L);
+  if (name)
+    lua_pushstring(L, name);
+  else
+  {
+    lua_pushvalue(L, 1);
+    lua_tostring(L, -1);
+  }
+  lua_replace(L, 1);
+  lua_settop(L, 1);
+
+  size_t length = 0;
+  const char* text = lua_tolstring(L, 1, &length);
+  const bool canWait = memchr(text, 6, length) && machine->code().isCartThread(L) && lua_isyieldable(L);
+  if (!canWait)
+  {
+    machine->print(state, text, length, false);
+    return print_result(L, state);
   }
 
-  machine->memory().penColor()->low(c);
-  cursor->set(x, y + TEXT_LINE_HEIGHT);
-
-  lua_settop(L, 0);
-  lua_pushlstring(L, text.data(), text.size());
-  auto* state = static_cast<Machine::PrintState*>(lua_newuserdata(L, sizeof(Machine::PrintState)));
-  new (state) Machine::PrintState();
+  new (lua_newuserdata(L, sizeof(Machine::PrintState))) Machine::PrintState(state);
 
   /* plain data, so a save state taken while a print waits can copy it as it is */
   if (lua_getfield(L, LUA_REGISTRYINDEX, "picante8.printstate") != LUA_TTABLE)
@@ -618,24 +607,16 @@ int print(lua_State* L)
     lua_setfield(L, LUA_REGISTRYINDEX, "picante8.printstate");
   }
   lua_setmetatable(L, -2);
-  state->x = x;
-  state->y = y;
-  state->color = c;
-
   return print_step(L);
 }
 
 int cursor(lua_State* L)
 {
   auto* cursor = machine->memory().cursor();
-  const int px = cursor->x(), py = cursor->y(), pc = machine->memory().penColor()->low();
+  const int px = cursor->x(), py = cursor->y(), pc = machine->memory().penColor()->value;
 
-  const int x = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : 0;
-  const int y = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : 0;
-  *cursor = { (uint8_t)x, (uint8_t)y };
-
-  if (lua_isnumber(L, 3))
-    machine->memory().penColor()->low(static_cast<retro8::color_t>((int)lua_tonumber(L, 3) & 0x0f));
+  *cursor = { uint8_t(whole(L, 1)), uint8_t(whole(L, 2)) };
+  drawColor(L, 3);
 
   lua_pushinteger(L, px);
   lua_pushinteger(L, py);
@@ -647,8 +628,8 @@ namespace debug
 {
   int debugprint(lua_State* L)
   {
-    std::string text = lua_tostring(L, 1);
-    std::cout << text << std::endl;
+    const char* text = lua_tostring(L, 1);
+    std::cout << (text ? text : "") << std::endl;
 
     return 0;
   }
@@ -709,16 +690,9 @@ namespace sprites
 
   int sspr(lua_State* L)
   {
-    coord_t sx = lua_tonumber(L, 1);
-    coord_t sy = lua_tonumber(L, 2);
-    coord_t sw = lua_tonumber(L, 3);
-    coord_t sh = lua_tonumber(L, 4);
-    coord_t dx = lua_tonumber(L, 5);
-    coord_t dy = lua_tonumber(L, 6);
-    coord_t dw = lua_to_or_default(L, number, 7, sw);
-    coord_t dh = lua_to_or_default(L, number, 8, sh);
-    bool flipX = lua_toboolean(L, 9);
-    bool flipY = lua_toboolean(L, 10);
+    const coord_t sx = whole(L, 1), sy = whole(L, 2), sw = whole(L, 3), sh = whole(L, 4), dx = whole(L, 5), dy = whole(L, 6);
+    const coord_t dw = whole(L, 7, sw), dh = whole(L, 8, sh);
+    const bool flipX = lua_toboolean(L, 9), flipY = lua_toboolean(L, 10);
 
     machine->sspr(sx, sy, sw, sh, dx, dy, dw, dh, flipX, flipY);
 
@@ -728,229 +702,31 @@ namespace sprites
 
 namespace math
 {
-  using real_t = double;
-  static constexpr real_t PI = 3.14159265358979323846;
-
-  /* PICO-8 maths results are 16.16 numbers, so sin(0.25) is exactly -1 */
-  static inline real_t fixed(real_t value) { return std::floor(value * 65536.0 + 0.5) / 65536.0; }
-
-  int cos(lua_State* L)
-  {
-    if (lua_isnumber(L, 1))
-    {
-      real_t angle = lua_tonumber(L, 1);
-      real_t value = std::cos(angle * 2 * PI);
-      lua_pushnumber(L, fixed(value));
-    }
-    else
-      lua_pushnumber(L, 0);
-
-    return 1;
-  }
-
-  int sin(lua_State* L)
-  {
-    if (lua_isnumber(L, 1))
-    {
-      real_t angle = lua_tonumber(L, 1);
-      real_t value = std::sin(-angle * 2 * PI);
-      lua_pushnumber(L, fixed(value));
-    }
-    else
-      lua_pushnumber(L, 0);
-
-    return 1;
-  }
-
-  int atan2(lua_State* L)
-  {
-    assert(lua_isnumber(L, 1));
-    real_t dx = lua_tonumber(L, 1);
-    real_t dy = lua_tonumber(L, 2);
-    real_t value = std::atan2(dx, dy) / (2 * PI) - 0.25;
-    if (value < 0.0)
-      value += 1.0;
-
-    lua_pushnumber(L, fixed(value) >= 1.0 ? 0.0 : fixed(value));
-
-    return 1;
-  }
-
   int srand(lua_State* L)
   {
-    real_t seed = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0;
-    machine->state().rnd.seed(seed);
-
+    machine->memory().seed(bits(L, 1));
     return 0;
   }
-
-#define FAIL_IF_NOT_NUMBER(i) do { if (!lua_isnumber(L, i)) { printf("Expected number but got %s\n", lua_typename(L, i)); assert(false); } } while (false)
 
   /* rnd(x) is in [0, x), and rnd(table) picks one of its elements */
   int rnd(lua_State* L)
   {
-    const double unit = machine->state().rnd() / ((double)machine->state().rnd.max() + 1.0);
-
     if (lua_istable(L, 1))
     {
-      const lua_Integer count = (lua_Integer)lua_rawlen(L, 1);
-      if (count <= 0)
+      const uint32_t count = uint32_t(lua_rawlen(L, 1));
+      if (!count)
         return 0;
-      lua_rawgeti(L, 1, 1 + (lua_Integer)(unit * (double)count));
+      lua_geti(L, 1, 1 + (machine->memory().random() >> 8) % count);
       return 1;
     }
 
-    const real_t max = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 1.0;
-    lua_pushnumber(L, unit * max);
-
-    return 1;
-  }
-
-  /* whole results go back as integers, so using them as table keys needs no conversion */
-  static void push_whole(lua_State* L, double value)
-  {
-    if (value >= -2147483648.0 && value < 2147483648.0)
-      lua_pushinteger(L, (lua_Integer)value);
-    else
-      lua_pushnumber(L, value);
-  }
-
-  int flr(lua_State* L)
-  {
-    if (lua_isinteger(L, 1))
-    {
-      lua_settop(L, 1);
-      return 1;
-    }
-    push_whole(L, std::floor(lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0));
-    return 1;
-  }
-
-  int ceil(lua_State* L)
-  {
-    if (lua_isinteger(L, 1))
-    {
-      lua_settop(L, 1);
-      return 1;
-    }
-    push_whole(L, std::ceil(lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0));
-    return 1;
-  }
-
-
-  int min(lua_State* L)
-  {
-    real_t v1 = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0;
-    real_t v2 = 0;
-
-    if (lua_gettop(L) == 2 && lua_isnumber(L, 2))
-      v2 = lua_tonumber(L, 2);
-
-    lua_pushnumber(L, std::min(v1, v2));
-
-    return 1;
-  }
-
-  int max(lua_State* L)
-  {
-    real_t v1 = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0;
-    real_t v2 = 0;
-
-    if (lua_gettop(L) == 2 && lua_isnumber(L, 2))
-    {
-      FAIL_IF_NOT_NUMBER(2);
-      v2 = lua_tonumber(L, 2);
-    }
-
-    lua_pushnumber(L, std::max(v1, v2));
-
-    return 1;
-  }
-
-  int mid(lua_State* L)
-  {
-    real_t a = lua_tonumber(L, 1);
-    real_t b = lua_tonumber(L, 2);
-    real_t c = lua_gettop(L) >= 3 ? lua_tonumber(L, 3) : 0;
-
-    if ((a <= b && b <= c) || (c <= b && b <= a))
-      lua_pushnumber(L, b);
-    else if ((b <= a && a <= c) || (c <= a && a <= b))
-      lua_pushnumber(L, a);
-    else
-      lua_pushnumber(L, c);
-
-    return 1;
-  }
-
-  int abs(lua_State* L)
-  {
-    if (lua_isnumber(L, 1))
-    {
-      real_t v = lua_tonumber(L, 1);
-      lua_pushnumber(L, std::abs(v));
-    }
-    else
-      lua_pushnumber(L, 0);
-
-    return 1;
-  }
-
-  int sgn(lua_State* L)
-  {
-    assert(lua_isnumber(L, 1));
-
-    real_t v = lua_tonumber(L, 1);
-    lua_pushnumber(L, v > 0 ? 1.0 : -1.0);
-
-    return 1;
-  }
-
-  int sqrt(lua_State* L)
-  {
-    assert(lua_isnumber(L, 1));
-
-    /* PICO-8 gives 0 for a negative number */
-    real_t v = lua_tonumber(L, 1);
-    lua_pushnumber(L, v > 0 ? fixed(std::sqrt(v)) : 0);
-
+    const uint32_t range = given(L, 1) ? bits(L, 1) : 0x10000;
+    lua_pushfixed(L, range ? int(machine->memory().random() % range) : 0);
     return 1;
   }
 }
 
 #define EXPECT_TYPE(tn, idx) do { if (!lua_is ## tn(L, idx)) std::cout << "expected " # tn << " but got " << lua_typename(L, idx) << std::endl; assert(false);} while (false)
-
-namespace bitwise
-{
-  /* the operators and these functions share Lua's PICO-8 16.16 fixed point bit maths */
-  int arith(lua_State* L, int op)
-  {
-    /* a missing or non-number argument counts as 0, so bor(nil, x) is x */
-    const lua_Number a = lua_isnumber(L, 1) ? lua_tonumber(L, 1) : 0;
-    const lua_Number b = lua_isnumber(L, 2) ? lua_tonumber(L, 2) : 0;
-
-    lua_pushnumber(L, a);
-    if (op != LUA_OPBNOT)
-      lua_pushnumber(L, b);
-    lua_arith(L, op);
-
-    return 1;
-  }
-
-  inline int band(lua_State* L) { return arith(L, LUA_OPBAND); }
-  inline int bor(lua_State* L) { return arith(L, LUA_OPBOR); }
-  inline int bxor(lua_State* L) { return arith(L, LUA_OPBXOR); }
-  inline int bnot(lua_State* L) { return arith(L, LUA_OPBNOT); }
-
-  inline int shl(lua_State* L) { return arith(L, LUA_OPSHL); }
-  inline int shr(lua_State* L) { return arith(L, LUA_OPSHR); }
-
-  inline int lshl(lua_State* L) { return arith(L, LUA_OPSHL); }
-  inline int lshr(lua_State* L) { return arith(L, LUA_OPLSHR); }
-
-  inline int rotl(lua_State* L) { return arith(L, LUA_OPROTL); }
-  inline int rotr(lua_State* L) { return arith(L, LUA_OPROTR); }
-}
 
 namespace sound
 {
@@ -988,132 +764,6 @@ namespace sound
 
     machine->sound().play(index, channel, start, length);
 #endif
-
-    return 0;
-  }
-}
-
-namespace string
-{
-  int sub(lua_State* L)
-  {
-    size_t length = 0;
-    const char* text = lua_isstring(L, 1) ? lua_tolstring(L, 1, &length) : nullptr;
-
-    if (!text)
-    {
-      lua_pushstring(L, "");
-      return 1;
-    }
-
-    const lua_Integer len = (lua_Integer)length;
-    lua_Integer first = lua_isnumber(L, 2) ? (lua_Integer)std::floor(lua_tonumber(L, 2)) : 1;
-    lua_Integer last = lua_isnumber(L, 3) ? (lua_Integer)std::floor(lua_tonumber(L, 3)) : -1;
-
-    if (first < 0) first = std::max<lua_Integer>(len + first + 1, 1);
-    else if (first == 0) first = 1;
-    if (last < 0) last = len + last + 1;
-    else if (last > len) last = len;
-
-    if (first > last)
-      lua_pushstring(L, "");
-    else
-      lua_pushlstring(L, text + first - 1, (size_t)(last - first + 1));
-
-    return 1;
-  }
-
-  int tostr(lua_State* L)
-  {
-    char buffer[32];
-
-    switch (lua_type(L, 1))
-    {
-    case LUA_TNONE:
-    case LUA_TNIL: lua_pushstring(L, "[nil]"); break;
-    case LUA_TBOOLEAN: lua_pushstring(L, lua_toboolean(L, 1) ? "true" : "false"); break;
-    case LUA_TNUMBER:
-    {
-      /* flag 1 shows the 16.16 bits in hex, flag 2 shows them as a whole number, true is the same as flag 1 */
-      const double value = lua_tonumber(L, 1);
-      const int flags = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : (lua_toboolean(L, 2) ? 1 : 0);
-      const uint32_t bits = (uint32_t)(int64_t)std::floor(value * 65536.0);
-
-      if ((flags & 3) == 3)
-        snprintf(buffer, sizeof(buffer), "0x%08x", (unsigned)bits);
-      else if (flags & 2)
-        snprintf(buffer, sizeof(buffer), "%d", (int32_t)bits);
-      else if (flags & 1)
-        snprintf(buffer, sizeof(buffer), "0x%04x.%04x", (unsigned)(bits >> 16), (unsigned)(bits & 0xffff));
-      else
-      {
-        lua_pushvalue(L, 1);
-        lua_tostring(L, -1);
-        break;
-      }
-
-      lua_pushstring(L, buffer);
-      break;
-    }
-    case LUA_TSTRING: lua_pushvalue(L, 1); break;
-    case LUA_TTABLE: lua_pushstring(L, "[table]"); break;
-    case LUA_TFUNCTION: lua_pushstring(L, "[function]"); break;
-    case LUA_TTHREAD: lua_pushstring(L, "[thread]"); break;
-    default: lua_pushstring(L, "[userdata]");
-    }
-
-    return 1;
-  }
-
-  int tonum(lua_State* L)
-  {
-    const int flags = lua_isnumber(L, 2) ? (int)lua_tonumber(L, 2) : 0;
-
-    if (lua_type(L, 1) == LUA_TNUMBER)
-    {
-      lua_pushvalue(L, 1);
-      return 1;
-    }
-
-    if (lua_type(L, 1) == LUA_TBOOLEAN)
-    {
-      lua_pushnumber(L, lua_toboolean(L, 1) ? 1 : 0);
-      return 1;
-    }
-
-    if (lua_type(L, 1) == LUA_TSTRING)
-    {
-      /* PICO-8 does not skip whitespace, so " 5" and "1\n" are not numbers */
-      std::string text = lua_tostring(L, 1);
-      if (text.find_first_of(" \t\n\r") != std::string::npos)
-        text.clear();
-
-      /* flag 0x1 reads the text as hex without a prefix */
-      if ((flags & 1) && !text.empty())
-      {
-        const bool negative = text[0] == '-';
-        text = (negative ? "-0x" : "0x") + text.substr(negative ? 1 : 0);
-      }
-
-      if (!text.empty() && lua_stringtonumber(L, text.c_str()) != 0)
-      {
-        /* flag 0x2 reads the value as raw 16.16 bits */
-        if (flags & 2)
-        {
-          const double raw = lua_tonumber(L, -1);
-          lua_pop(L, 1);
-          lua_pushnumber(L, (int32_t)(uint32_t)(int64_t)raw / 65536.0);
-        }
-        return 1;
-      }
-    }
-
-    /* flag 0x4 asks for 0 instead of nothing when the conversion fails */
-    if (flags & 4)
-    {
-      lua_pushnumber(L, 0);
-      return 1;
-    }
 
     return 0;
   }
@@ -1304,7 +954,7 @@ namespace platform
     if (lua_gettop(L) >= 1)
     {
       using bt_t = retro8::button_t;
-      static constexpr std::array<bt_t, 6> buttons = { bt_t::LEFT, bt_t::RIGHT, bt_t::UP, bt_t::DOWN, bt_t::ACTION1, bt_t::ACTION2 };
+      static constexpr std::array<bt_t, 7> buttons = { bt_t::LEFT, bt_t::RIGHT, bt_t::UP, bt_t::DOWN, bt_t::ACTION1, bt_t::ACTION2, bt_t::PAUSE };
       const int bindex = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : -1;
 
       if (index < PLAYER_COUNT && bindex >= 0 && bindex < (int)buttons.size())
@@ -1330,7 +980,7 @@ namespace platform
     if (lua_gettop(L) >= 1)
     {
       using bt_t = retro8::button_t;
-      static constexpr std::array<bt_t, 6> buttons = { bt_t::LEFT, bt_t::RIGHT, bt_t::UP, bt_t::DOWN, bt_t::ACTION1, bt_t::ACTION2 };
+      static constexpr std::array<bt_t, 7> buttons = { bt_t::LEFT, bt_t::RIGHT, bt_t::UP, bt_t::DOWN, bt_t::ACTION1, bt_t::ACTION2, bt_t::PAUSE };
       const int bindex = lua_isnumber(L, 1) ? (int)lua_tonumber(L, 1) : -1;
 
       if (index < PLAYER_COUNT && bindex >= 0 && bindex < (int)buttons.size())
@@ -1370,7 +1020,16 @@ namespace platform
 #if SOUND_ENABLED
     return machine->sound().musicTicks();
 #else
-    return 0;
+    return -1;
+#endif
+  }
+
+  static int music_patterns()
+  {
+#if SOUND_ENABLED
+    return machine->sound().musicPatterns();
+#else
+    return -1;
 #endif
   }
 
@@ -1419,13 +1078,20 @@ namespace platform
       break;
     }
     case 6: lua_pushstring(L, lua::cartParam.c_str()); break;
-    case 5: lua_pushinteger(L, 41); break;
-    case 7: case 8: case 9: lua_pushinteger(L, fps); break;
+    case 5: lua_pushinteger(L, 42); break;
+    case 7: case 8: lua_pushinteger(L, fps); break;
+    case 9: lua_pushinteger(L, 60); break;
+    case 11: lua_pushinteger(L, 1); break;
+    case 12: lua_pushinteger(L, Menu::LEFT); break;
+    case 13: lua_pushinteger(L, Menu::top(Menu::lines(*machine))); break;
+    case 14: lua_pushinteger(L, Menu::LEFT + Menu::WIDTH - 1); break;
+    case 15: lua_pushinteger(L, Menu::top(Menu::lines(*machine)) + Menu::height(Menu::lines(*machine)) - 1); break;
     case 16: case 17: case 18: case 19: lua_pushinteger(L, channel_sound(n - 16)); break;
     case 46: case 47: case 48: case 49: lua_pushinteger(L, channel_sound(n - 46)); break;
     case 20: case 21: case 22: case 23: lua_pushinteger(L, channel_note(n - 20)); break;
     case 50: case 51: case 52: case 53: lua_pushinteger(L, channel_note(n - 50)); break;
     case 24: case 54: lua_pushinteger(L, music_pattern()); break;
+    case 25: case 55: lua_pushinteger(L, music_patterns()); break;
     case 26: case 56: lua_pushinteger(L, music_ticks()); break;
     case 57: lua_pushboolean(L, music_pattern() >= 0); break;
     case 28:
@@ -1436,7 +1102,10 @@ namespace platform
       break;
     }
     case 30: lua_pushboolean(L, (machine->memory().base()[0x5f2d] & 1) && !machine->state().keyboard.typed.empty()); break;
-    case 110: case 120: case 121: lua_pushboolean(L, 0); break;
+    case 104: case 110: case 120: case 121: case 122: lua_pushboolean(L, 0); break;
+    case 109: case 111: lua_pushinteger(L, 256); break;
+    case 124: lua_pushliteral(L, "/"); break;
+    case 64: case 65: case 66: case 67: case 68: case 69: case 70: case 71: lua_pushnil(L); break;
     case 32: case 33: case 34: case 36: case 38: case 39:
     {
       const auto& mouse = machine->state().mouse;
@@ -1547,6 +1216,13 @@ namespace platform
 
   /* load(cart, [breadcrumb], [param]) ends this cart and starts another from the same folder once the frame is over; anything
    * that is not a cart file goes to Lua's own load, which PICO-8 does not have */
+  static int leave(lua_State* L)
+  {
+    if (machine->code().isCartThread(L) && lua_isyieldable(L))
+      return lua_yield(L, 0);
+    return 0;
+  }
+
   int load(lua_State* L)
   {
     const std::string path = lua_isstring(L, 1) && !lua_isnumber(L, 1) ? retro8::io::findCart(lua_tostring(L, 1)) : std::string();
@@ -1566,13 +1242,25 @@ namespace platform
 
     lua::pendingCart = path;
     lua::pendingParam = lua_isstring(L, 3) ? lua_tostring(L, 3) : "";
-    lua::cartBreadcrumb = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+    lua::pendingBreadcrumb = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+    lua::request = lua::Request::LOAD;
+    return leave(L);
+  }
 
-    if (machine->code().isCartThread(L) && lua_isyieldable(L))
-      return lua_yield(L, 0);
+  int run(lua_State* L)
+  {
+    lua::pendingParam = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
+    lua::request = lua::Request::RESET;
+    return leave(L);
+  }
 
-    lua_pushboolean(L, 1);
-    return 1;
+  int stop(lua_State* L)
+  {
+    if (lua_gettop(L) > 0 && !lua_isnil(L, 1))
+      print(L);
+    machine->code().stop();
+    lua_settop(L, 0);
+    return leave(L);
   }
 
   /* flip() ends the frame early, and the cart carries on from here on the next one */
@@ -1586,30 +1274,101 @@ namespace platform
 
   int extcmd(lua_State* L)
   {
-    //TODO: implement
-    return 0;
+    const std::string command = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
+
+    if (command == "pause")
+      lua::request = lua::Request::PAUSE;
+    else if (command == "reset")
+      return run((lua_settop(L, 0), L));
+    else if (command == "go_back")
+    {
+      lua::request = lua::Request::BACK;
+      return leave(L);
+    }
+
+    lua_pushnil(L);
+    return 1;
   }
+
+  static constexpr const char* MENU = "picante8.menu";
+  static constexpr int MENU_ITEMS = 5;
+  static int menuCurrent = 0;
 
   int menuitem(lua_State* L)
   {
-    //TODO: implement
+    const int value = lua_isnil(L, 1) ? menuCurrent : whole(L, 1);
+    const int index = value & 0xff;
+    lua_settop(L, 3);
+    if (index < 1 || index > MENU_ITEMS)
+      return 0;
+
+    if (lua_getfield(L, LUA_REGISTRYINDEX, MENU) != LUA_TTABLE)
+    {
+      lua_pop(L, 1);
+      lua_newtable(L);
+      lua_pushvalue(L, -1);
+      lua_setfield(L, LUA_REGISTRYINDEX, MENU);
+    }
+
+    if (lua_isnil(L, 2) && lua_isnil(L, 3))
+    {
+      lua_pushnil(L);
+      lua_rawseti(L, 4, index);
+      return 0;
+    }
+
+    if (lua_rawgeti(L, 4, index) != LUA_TTABLE)
+    {
+      lua_pop(L, 1);
+      lua_newtable(L);
+      lua_pushvalue(L, -1);
+      lua_rawseti(L, 4, index);
+    }
+
+    if (lua_isstring(L, 2))
+    {
+      lua_pushvalue(L, 2);
+      lua_setfield(L, 5, "label");
+    }
+    if (lua_isfunction(L, 3))
+    {
+      lua_pushvalue(L, 3);
+      lua_setfield(L, 5, "call");
+    }
+    if (!lua_isnil(L, 1))
+    {
+      lua_pushinteger(L, (value >> 8) & 0xff);
+      lua_setfield(L, 5, "mask");
+    }
     return 0;
   }
 
   int time(lua_State* L)
   {
     /* PICO-8 time moves on by one frame every frame, whatever the real clock does */
-    lua_pushnumber(L, machine->code().time());
+    lua_pushfixed(L, int32_t(int64_t(machine->code().time() * 65536.0 + 1e-6)));
+    return 1;
+  }
+
+  int trace(lua_State* L)
+  {
+    lua_State* from = lua_isthread(L, 1) ? lua_tothread(L, 1) : L;
+    const int base = lua_isthread(L, 1) ? 1 : 0;
+    luaL_traceback(L, from, lua_isstring(L, base + 1) ? lua_tostring(L, base + 1) : nullptr,
+      lua_isnumber(L, base + 2) ? whole(L, base + 2) : from == L ? 1 : 0);
     return 1;
   }
 
   int printh(lua_State* L)
   {
-    //TODO: finish implementing additional parameters
-    
-    std::string text = lua_tostring(L, 1);
-    std::cout << text << std::endl;
+    if (lua_gettop(L) == 0)
+      return 0;
 
+    const char* name = print_text(L);
+    if (!name)
+      name = lua_tostring(L, 1);
+    std::puts(name);
+    std::fflush(stdout);
     return 0;
   }
 }
@@ -1621,6 +1380,7 @@ void lua::registerFunctions(lua_State* L)
   lua_register(L, "pset", pset);
   lua_register(L, "pget", pget);
   lua_register(L, "pal", pal);
+  lua_register(L, "reset", reset);
   lua_register(L, "palt", palt);
   lua_register(L, "color", color);
   lua_register(L, "line", line);
@@ -1629,6 +1389,10 @@ void lua::registerFunctions(lua_State* L)
   lua_register(L, "rectfill", rectfill);
   lua_register(L, "circ", circ);
   lua_register(L, "circfill", circfill);
+  lua_register(L, "oval", oval);
+  lua_register(L, "ovalfill", ovalfill);
+  lua_register(L, "rrect", rrect);
+  lua_register(L, "rrectfill", rrectfill);
   lua_register(L, "clip", draw::clip);
   lua_register(L, "cls", cls);
   lua_register(L, "spr", spr);
@@ -1650,37 +1414,12 @@ void lua::registerFunctions(lua_State* L)
   lua_register(L, "__debugprint", debug::debugprint);
   lua_register(L, "__breakpoint", debug::breakpoint);
 
-  lua_register(L, "cos", math::cos);
-  lua_register(L, "sin", math::sin);
-  lua_register(L, "atan2", math::atan2);
+  luaP8_register(L);
   lua_register(L, "srand", math::srand);
   lua_register(L, "rnd", math::rnd);
-  lua_register(L, "flr", math::flr);
-  lua_register(L, "ceil", math::ceil);
-  lua_register(L, "min", math::min);
-  lua_register(L, "max", math::max);
-  lua_register(L, "mid", math::mid);
-  lua_register(L, "abs", math::abs);
-  lua_register(L, "sgn", math::sgn);
-  lua_register(L, "sqrt", math::sqrt);
-
-  lua_register(L, "band", bitwise::band);
-  lua_register(L, "bor", bitwise::bor);
-  lua_register(L, "bxor", bitwise::bxor);
-  lua_register(L, "bnot", bitwise::bnot);
-  lua_register(L, "shl", bitwise::shl);
-  lua_register(L, "shr", bitwise::shr);
-  lua_register(L, "lshl", bitwise::lshl);
-  lua_register(L, "lshr", bitwise::lshr);
-  lua_register(L, "rotl", bitwise::rotl);
-  lua_register(L, "rotr", bitwise::rotr);
 
   lua_register(L, "music", ::sound::music);
   lua_register(L, "sfx", ::sound::sfx);
-
-  lua_register(L, "sub", string::sub);
-  lua_register(L, "tostr", string::tostr);
-  lua_register(L, "tonum", string::tonum);
 
   lua_register(L, "btn", platform::btn);
   lua_register(L, "btnp", platform::btnp);
@@ -1688,6 +1427,9 @@ void lua::registerFunctions(lua_State* L)
   lua_register(L, "t", platform::time);
   lua_register(L, "extcmd", platform::extcmd);
   lua_register(L, "menuitem", platform::menuitem);
+  lua_register(L, "run", platform::run);
+  lua_register(L, "stop", platform::stop);
+  lua_register(L, "trace", platform::trace);
   lua_register(L, "stat", platform::stat);
   lua_register(L, "cartdata", platform::cartdata);
   lua_register(L, "dset", platform::dset);
@@ -1829,7 +1571,7 @@ void Code::loadAPI()
   LOGD("Loading extended PICO-8 Api");
 
   /* the API is written with string and math, which carts themselves do not get */
-  if (luaL_loadstring(L, lua_api_string) != LUA_OK)
+  if (luaL_loadbuffer(L, lua_api_string, std::strlen(lua_api_string), "=api") != LUA_OK)
     printError("api.lua loading");
   else
   {
@@ -1841,7 +1583,7 @@ void Code::loadAPI()
 
   lua_pushliteral(L, "");
   lua_newtable(L);
-  lua_pushcfunction(L, string_index);
+  lua_pushcfunction(L, luaP8_stringindex);
   lua_setfield(L, -2, "__index");
   lua_setmetatable(L, -2);
   lua_pop(L, 1);
@@ -1853,18 +1595,31 @@ void Code::printError(const char* where)
 {
   //for (int i = 1; i < lua_gettop(L); ++i)
   {
-    std::cout << "Error on " << where << std::endl;
+    const char* text = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+    std::string message = std::strncmp(text, "cart:", 5) == 0 ? std::string("line ") + (text + 5)
+      : luaP8_errorline ? "line " + std::to_string(luaP8_errorline) + ": " + text : text;
+    luaP8_errorline = 0;
 
-    //luaL_traceback(L, L, NULL, 1);
-    //printf("%s\n", lua_tostring(L, -1));
-
-    if (lua_isstring(L, -1))
+    if (message != _lastError)
     {
-      const char* message = lua_tostring(L, -1);
-      std::cout << message << std::endl;
+      _lastError = message;
+      std::cout << "Error on " << where << std::endl << message << std::endl;
+      lua::cartError = message.substr(0, message.find('\n'));
     }
   }
   lua_settop(L, 0);
+}
+
+static void hideLibraries(lua_State* L)
+{
+  static const char* const hidden[] = {
+    "_G", "_VERSION", "collectgarbage", "coroutine", "dofile", "error", "loadfile", "pcall", "table", "tonumber", "xpcall"
+  };
+  for (const char* name : hidden)
+  {
+    lua_pushnil(L);
+    lua_setglobal(L, name);
+  }
 }
 
 bool Code::initFromSource(const std::string& code)
@@ -1873,6 +1628,8 @@ bool Code::initFromSource(const std::string& code)
     L = pool::newState();
 
   registerFunctions(L);
+
+  hideLibraries(L);
 
   /* the API as it stands before the cart runs, for carts that replace _ENV */
   lua_newtable(L);
@@ -1894,9 +1651,9 @@ bool Code::initFromSource(const std::string& code)
 
   buildPermanents();
 
-  if (luaL_loadstring(L, code.c_str()) != LUA_OK)
+  if (luaL_loadbuffer(L, code.c_str(), code.size(), "=cart") != LUA_OK)
   {
-    printError("luaL_loadString");
+    printError("load");
     return false;
   }
 
@@ -1906,13 +1663,16 @@ bool Code::initFromSource(const std::string& code)
 
 namespace
 {
-  /* records a value as a permanent under a name, keeping the first name a value is found under */
   void addPermanent(lua_State* L, int perm, int unperm, int value, const std::string& name)
   {
     value = lua_absindex(L, value);
     const int type = lua_type(L, value);
     if (type != LUA_TFUNCTION && type != LUA_TTABLE && type != LUA_TUSERDATA && type != LUA_TTHREAD && type != LUA_TLIGHTUSERDATA)
       return;
+
+    lua_pushstring(L, name.c_str());
+    lua_pushvalue(L, value);
+    lua_rawset(L, unperm);
 
     lua_pushvalue(L, value);
     lua_rawget(L, perm);
@@ -1924,10 +1684,6 @@ namespace
     lua_pushvalue(L, value);
     lua_pushstring(L, name.c_str());
     lua_rawset(L, perm);
-
-    lua_pushstring(L, name.c_str());
-    lua_pushvalue(L, value);
-    lua_rawset(L, unperm);
   }
 
   /* a table and the values one level inside it */
@@ -1991,6 +1747,20 @@ namespace
   }
 }
 
+static int olderName(lua_State* L)
+{
+  std::string name = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+  for (const char* prefix : { "g._G", "lib._G" })
+    if (name.compare(0, std::strlen(prefix), prefix) == 0)
+      name = "g" + name.substr(std::strlen(prefix));
+  lua_pushstring(L, name.c_str());
+  if (lua_rawget(L, 1) != LUA_TNIL || name.compare(0, 2, "g.") != 0)
+    return 1;
+  lua_pushstring(L, ((name.find('.', 2) == std::string::npos ? "lib._G." : "lib.") + name.substr(2)).c_str());
+  lua_rawget(L, 1);
+  return 1;
+}
+
 void Code::buildPermanents()
 {
   lua_newtable(L);
@@ -2026,6 +1796,12 @@ void Code::buildPermanents()
   }
   lua_pop(L, 1);
 
+  lua_pushcfunction(L, luaP8_allnext);
+  addPermanent(L, perm, unperm, -1, "p8.all");
+  lua_pushcfunction(L, luaP8_nothing);
+  addPermanent(L, perm, unperm, -1, "p8.nothing");
+  lua_pop(L, 2);
+
   const char* registryNames[] = { "picante8.api", "picante8.lua_load" };
   for (const char* name : registryNames)
   {
@@ -2052,6 +1828,10 @@ void Code::buildPermanents()
   lua_pop(L, 1);
 
   lua_setfield(L, LUA_REGISTRYINDEX, "picante8.globals");
+  lua_newtable(L);
+  lua_pushcfunction(L, olderName);
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, unperm);
   lua_setfield(L, LUA_REGISTRYINDEX, "picante8.unperm");
   lua_setfield(L, LUA_REGISTRYINDEX, "picante8.perm");
 }
@@ -2126,6 +1906,11 @@ bool Code::saveState(std::string& out)
     lua_xmove(_thread, L, 1);
     lua_setfield(L, root, "thread");
   }
+
+  lua_getfield(L, LUA_REGISTRYINDEX, platform::MENU);
+  lua_setfield(L, root, "menu");
+  lua_pushboolean(L, _stopped);
+  lua_setfield(L, root, "stopped");
 
   /* the collector stays off while Eris works, as it walks objects Eris has only half built */
   lua_gc(L, LUA_GCSTOP, 0);
@@ -2257,6 +2042,11 @@ bool Code::loadState(const std::string& in)
   else
     lua_pop(L, 1);
 
+  lua_getfield(L, root, "menu");
+  lua_setfield(L, LUA_REGISTRYINDEX, platform::MENU);
+  lua_getfield(L, root, "stopped");
+  _stopped = lua_toboolean(L, -1);
+
   _time = time;
   _phase = Phase(phase);
   _suspended = suspended && _thread;
@@ -2296,10 +2086,20 @@ void Code::start(Phase phase)
   step();
 }
 
+static unsigned int dataAddress(unsigned int address) { return machine->memory().dataAddress(address_t(address)); }
+
+static void lendMemory()
+{
+  luaP8_memory = machine->memory().base();
+  luaP8_address = dataAddress;
+}
+
 void Code::step()
 {
+  lendMemory();
   static const char* names[] = { "lua_pcall on init", "_init", "_update", "_draw" };
 
+  luaP8_errorline = 0;
   const int status = lua_resume(_thread, L, 0);
   _suspended = status == LUA_YIELD;
   if (_suspended)
@@ -2343,6 +2143,9 @@ void Code::frame()
 {
   _frameStart = seconds_now();
   _time += require60fps() ? 1.0 / 60.0 : 1.0 / 30.0;
+
+  if (_stopped)
+    return;
 
   if (_waitFrames > 0)
   {
@@ -2394,6 +2197,57 @@ void Code::callFunction(const char* name, int ret)
   start(phase);
 }
 
+std::vector<Code::MenuItem> Code::menuItems()
+{
+  std::vector<MenuItem> items;
+  const int top = lua_gettop(L);
+  if (lua_getfield(L, LUA_REGISTRYINDEX, platform::MENU) == LUA_TTABLE)
+    for (int index = 1; index <= platform::MENU_ITEMS; ++index)
+    {
+      if (lua_rawgeti(L, -1, index) == LUA_TTABLE)
+      {
+        lua_getfield(L, -1, "label");
+        items.push_back({ index, lua_isstring(L, -1) ? lua_tostring(L, -1) : "" });
+        lua_pop(L, 1);
+      }
+      lua_pop(L, 1);
+    }
+  lua_settop(L, top);
+  return items;
+}
+
+bool Code::chooseMenuItem(int index, int buttons)
+{
+  const int top = lua_gettop(L);
+  bool stays = false;
+
+  if (lua_getfield(L, LUA_REGISTRYINDEX, platform::MENU) == LUA_TTABLE && lua_rawgeti(L, -1, index) == LUA_TTABLE)
+  {
+    lua_getfield(L, -1, "mask");
+    const int mask = int(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    buttons &= ~mask;
+    if (!buttons)
+      stays = true;
+    else if (lua_getfield(L, -1, "call") == LUA_TFUNCTION)
+    {
+      platform::menuCurrent = index;
+      lendMemory();
+      lua_pushinteger(L, buttons);
+      if (lua_pcall(L, 1, 1, 0) == LUA_OK)
+        stays = lua_toboolean(L, -1);
+      else
+      {
+        printError("menuitem");
+        lua_settop(L, 0);
+        return false;
+      }
+    }
+  }
+  lua_settop(L, top);
+  return stays;
+}
+
 void Code::update()
 {
   if (_update60)
@@ -2415,8 +2269,11 @@ void Code::init()
 }
 
 std::string lua::cartdataDirectory;
+lua::Request lua::request = lua::Request::NONE;
 std::string lua::pendingCart;
 std::string lua::pendingParam;
+std::string lua::pendingBreadcrumb;
+std::string lua::cartError;
 std::string lua::cartParam;
 std::string lua::cartBreadcrumb;
 

@@ -11,14 +11,16 @@ Retro8 stopped short of the newer PICO-8 syntax, so about half of a typical cart
 adds:
 
 - **Syntax:** `\` integer division, `//` comments, the `@` `%` `$` peek operators, `^^` xor, `>>>` `<<>` `>><`, every
-  compound assignment (`\=` `..=` `^=` `&=` `|=` `^^=` `<<=` `>>=` `>>>=`), `local x += y`, binary literals, numbers
-  that run straight into a keyword (`10do`, `0then`), glyph variables, and the `?` print shorthand.
+  compound assignment (`\=` `..=` `^=` `&=` `|=` `^^=` `<<=` `>>=` `>>>=` `<<>=` `>><=`), `local x += y`, binary
+  literals, numbers that run straight into a keyword (`10do`, `0then`), glyph variables, and the `?` print shorthand.
 - **Short statements:** `while (cond) stat` on one line, `if (cond) ... else ...` without running both branches, and
   `do ... end` blocks that span several lines inside a short `if`.
 - **Numbers:** bitwise operators and `band` `bor` `bxor` `bnot` `shl` `shr` `lshr` `rotl` `rotr` work on 16.16 fixed
   point like PICO-8, and integer division or modulo by zero no longer stops the cart.
-- **Strings:** the P8SCII escapes `\*` `\#` `\-` `\|` `\+` `\^`, a working `sub`, and `tostr` and `tonum` with their
-  PICO-8 formats and flags.
+- **Text:** every P8SCII code in the PICO-8 manual, including wide, tall, dotted, outlined and inverted text, cursor
+  moves, tab stops, drawings inside a string, memory writes, timed waits, and notes played with `\a`. The screen
+  scrolls the way PICO-8 scrolls it, and `print` returns the same right and bottom edges.
+- **Strings:** `sub`, `tostr` and `tonum` with their PICO-8 formats and flags.
 - **Custom fonts:** a font poked into `0x5600` is used after the P8SCII `\14` code or by default once `0x5f58` has
   `0x81` set, with its own width, height, offsets and per character adjustments, until `\15` switches back.
 - **API:** `split` `chr` `ord` `deli` `pack` `unpack` `inext` `stop` `oval` `ovalfill`, `add` with an index, `count`
@@ -31,12 +33,17 @@ adds:
 - **Numbers:** arithmetic is 16.16 fixed point like PICO-8, so results wrap at 32768, multiplication and division round
   the same way, and numbers print to the same four decimal places. Literals such as `0xffff` and `0x8000` wrap to the
   signed PICO-8 range, and division by zero gives the largest number of the matching sign.
-- **More API:** `tline`, `reset`, `serial`, `rnd(table)`, `pal(table)`, previous values from `camera`, `pal`, `color`,
-  `cursor` and `clip`, `print` returning its right and bottom edges with wide and tall text, string indexing with
-  `s[i]`, glyph variables for fill patterns, and the API staying reachable from a cart that replaces `_ENV`.
-- **Loading:** PNG carts with plain text code load, and a damaged or uncompilable cart fails cleanly instead of
-  stopping the frontend.
-- **Speed:** filled circles draw one span per row, and whole number table keys skip the float conversion.
+- **More API:** `tline`, `run`, `stop`, `reset`, `serial`, `rnd(table)`, `pal(table)`, previous values from `camera`,
+  `pal`, `color`, `cursor` and `clip`, string indexing with `s[i]`, glyph variables for fill patterns, and the API
+  staying reachable from a cart that replaces `_ENV`. `rnd` gives the same numbers as PICO-8 for the same seed.
+- **Loading:** PNG carts with plain text code load, text carts with short or missing sections load as they do in
+  PICO-8, and a damaged or uncompilable cart fails cleanly instead of stopping the frontend. An error in a cart is
+  shown once with its line number.
+- **Pause menu:** Start opens it with the cart's own `menuitem` entries, a way back to the cart that loaded this one,
+  and Reset Cart. A cart that sets `0x5f30` to 1 gets the button instead. `extcmd` can pause, reset and go back.
+- **Speed:** the Lua machine works on whole 16.16 numbers instead of converting to and from floating point, the
+  common API functions are written in C, drawing works on several pixels at once, sound is made in blocks, and a frame
+  that has not changed is not drawn again.
 - **Sound:** a new sound engine with all eight waveforms and effects, custom instruments, looping sounds, music fades
   and channel masks, the reverb, dampen and distortion filters, and output limited to PICO-8's bandwidth. Its
   behaviour was checked against recordings of PICO-8 itself. The buzz, detune, reverb and dampen settings of each
@@ -86,9 +93,12 @@ Cross-compile by passing the toolchain, for example `make CC=aarch64-linux-gnu-g
 
 ## Checking
 
-`tools/check.sh` builds a host copy of the core around `tools/harness.cpp` and runs `tests/ops.p8` and `tests/api.p8`,
-which cover the syntax and behaviour listed above. Pass a folder of carts to also report which of them load and run 30
-frames.
+`tools/check.sh` builds a host copy of the core around `tools/harness.cpp` and runs three sets of carts:
+
+- `tests/ops.p8` and `tests/api.p8` cover the syntax and behaviour listed above.
+- The carts in `tests/pico8` draw, calculate and play sound in several thousand ways and print what they got. Each
+  `.txt` beside them is what PICO-8 0.2.6b printed for the same cart, and any line that differs is shown.
+- Pass a folder of carts to also report which of them load and run 30 frames.
 
 The harness also takes these environment variables:
 
@@ -117,5 +127,7 @@ core compiles in.
 - [Retro8](https://github.com/libretro/retro8) by Jack (jakz), which Picante8 is a fork of.
 - [Eris](https://github.com/fnuecke/eris) by Florian Nuecke, MIT licence, which saves and restores the Lua state for
   save states. Its notice is kept in `src/lua/eris.c`.
+- PICO-8's font is by Joseph White (zep), who has
+  [released it as CC-0](https://www.lexaloffle.com/pico-8.php?page=faq).
 - [zepto8](https://github.com/samhocevar/zepto8) by Sam Hocevar, whose measurements of PICO-8's waveforms and noise the
   sound engine follows.

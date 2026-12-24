@@ -13,6 +13,7 @@
 
 
 #include "llimits.h"
+#include "lfix.h"
 #include "lua.h"
 
 
@@ -55,8 +56,8 @@
 
 
 /* Variant tags for numbers */
-#define LUA_TNUMFLT	(LUA_TNUMBER | (0 << 4))  /* float numbers */
-#define LUA_TNUMINT	(LUA_TNUMBER | (1 << 4))  /* integer numbers */
+#define LUA_TNUMFLT	(LUA_TNUMBER | (0 << 4))
+#define LUA_TNUMINT	(LUA_TNUMBER | (1 << 4))
 
 
 /* Bit mark for collectable types */
@@ -102,8 +103,7 @@ typedef union Value {
   void *p;         /* light userdata */
   int b;           /* booleans */
   lua_CFunction f; /* light C functions */
-  lua_Integer i;   /* integer numbers */
-  lua_Number n;    /* float numbers */
+  lua_Fixed x;
 } Value;
 
 
@@ -139,9 +139,9 @@ typedef struct lua_TValue {
 /* Macros to test type */
 #define checktag(o,t)		(rttype(o) == (t))
 #define checktype(o,t)		(ttnov(o) == (t))
-#define ttisnumber(o)		checktype((o), LUA_TNUMBER)
-#define ttisfloat(o)		checktag((o), LUA_TNUMFLT)
-#define ttisinteger(o)		checktag((o), LUA_TNUMINT)
+#define ttisnumber(o)		checktag((o), LUA_TNUMFLT)
+#define ttisfloat(o)		(ttisnumber(o) && !fix_iswhole(val_(o).x))
+#define ttisinteger(o)		(ttisnumber(o) && fix_iswhole(val_(o).x))
 #define ttisnil(o)		checktag((o), LUA_TNIL)
 #define ttisboolean(o)		checktag((o), LUA_TBOOLEAN)
 #define ttislightuserdata(o)	checktag((o), LUA_TLIGHTUSERDATA)
@@ -160,10 +160,10 @@ typedef struct lua_TValue {
 
 
 /* Macros to access values */
-#define ivalue(o)	check_exp(ttisinteger(o), val_(o).i)
-#define fltvalue(o)	check_exp(ttisfloat(o), val_(o).n)
-#define nvalue(o)	check_exp(ttisnumber(o), \
-	(ttisinteger(o) ? cast_num(ivalue(o)) : fltvalue(o)))
+#define fixvalue(o)	check_exp(ttisnumber(o), val_(o).x)
+#define ivalue(o)	check_exp(ttisinteger(o), (lua_Integer)fix_floor(val_(o).x))
+#define fltvalue(o)	check_exp(ttisnumber(o), cast_num(fix_todouble(val_(o).x)))
+#define nvalue(o)	fltvalue(o)
 #define gcvalue(o)	check_exp(iscollectable(o), val_(o).gc)
 #define pvalue(o)	check_exp(ttislightuserdata(o), val_(o).p)
 #define tsvalue(o)	check_exp(ttisstring(o), gco2ts(val_(o).gc))
@@ -195,17 +195,12 @@ typedef struct lua_TValue {
 /* Macros to set values */
 #define settt_(o,t)	((o)->tt_=(t))
 
-#define setfltvalue(obj,x) \
-  { TValue *io=(obj); val_(io).n=(x); settt_(io, LUA_TNUMFLT); }
+#define setfixvalue(obj,v) \
+  { TValue *io=(obj); val_(io).x=(v); settt_(io, LUA_TNUMFLT); }
 
-#define chgfltvalue(obj,x) \
-  { TValue *io=(obj); lua_assert(ttisfloat(io)); val_(io).n=(x); }
+#define setfltvalue(obj,v) setfixvalue(obj, fix_fromdouble(v))
 
-#define setivalue(obj,x) \
-  { TValue *io=(obj); val_(io).i=(x); settt_(io, LUA_TNUMINT); }
-
-#define chgivalue(obj,x) \
-  { TValue *io=(obj); lua_assert(ttisinteger(io)); val_(io).i=(x); }
+#define setivalue(obj,v) setfixvalue(obj, fix_whole(v))
 
 #define setnilvalue(obj) settt_(obj, LUA_TNIL)
 
@@ -534,8 +529,7 @@ LUAI_FUNC int luaO_int2fb (unsigned int x);
 LUAI_FUNC int luaO_fb2int (int x);
 LUAI_FUNC int luaO_utf8esc (char *buff, unsigned long x);
 LUAI_FUNC int luaO_ceillog2 (unsigned int x);
-LUAI_FUNC int luaO_p8bitwise (int op, const TValue *p1, const TValue *p2,
-                               TValue *res);
+LUAI_FUNC int luaO_tofix (const TValue *o, lua_Fixed *out);
 LUAI_FUNC void luaO_arith (lua_State *L, int op, const TValue *p1,
                            const TValue *p2, TValue *res);
 LUAI_FUNC size_t luaO_str2num (const char *s, TValue *o);

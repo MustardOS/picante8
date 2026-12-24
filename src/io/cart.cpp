@@ -98,38 +98,112 @@ bool io::cartRom(const std::string& name, uint8_t* rom)
   return true;
 }
 
+namespace
+{
+  struct Running
+  {
+    std::string path;
+    std::string param;
+    std::string breadcrumb;
+    std::vector<uint8_t> image;
+  };
+
+  Running first, current;
+  std::vector<Running> previous;
+
+  bool start(Machine*& m, const Running& cart)
+  {
+    lua::cartdataFlush();
+    lua::request = lua::Request::NONE;
+
+    const std::string directory = io::cartDirectory, param = lua::cartParam, breadcrumb = lua::cartBreadcrumb;
+    const size_t slash = cart.path.find_last_of('/');
+    if (slash != std::string::npos)
+      io::cartDirectory = cart.path.substr(0, slash);
+    lua::cartParam = cart.param;
+    lua::cartBreadcrumb = cart.breadcrumb;
+
+    Machine* old = m;
+    m = machine = new Machine();
+    m->code().loadAPI();
+
+    if (!io::loadCart(cart.image.data(), cart.image.size(), *m))
+    {
+      delete m;
+      m = machine = old;
+      io::cartDirectory = directory;
+      lua::cartParam = param;
+      lua::cartBreadcrumb = breadcrumb;
+      return false;
+    }
+
+    delete old;
+
+    if (m->code().hasInit())
+      m->code().init();
+    return true;
+  }
+}
+
+bool io::startCart(Machine*& m, const std::string& path, const uint8_t* data, size_t size)
+{
+  first = Running();
+  first.path = path;
+  first.image.assign(data, data + size);
+  cartDirectory.clear();
+  return resetCart(m);
+}
+
+bool io::resetCart(Machine*& m)
+{
+  if (!start(m, first))
+    return false;
+  current = first;
+  previous.clear();
+  return true;
+}
+
 bool io::switchCart(Machine*& m)
 {
-  const std::string path = lua::pendingCart;
-  lua::pendingCart.clear();
+  const lua::Request request = lua::request;
+  lua::request = lua::Request::NONE;
 
-  std::vector<uint8_t> data;
-  if (path.empty() || !readFile(path, data))
-    return false;
-
-  lua::cartdataFlush();
-
-  Machine* previous = m;
-  m = machine = new Machine();
-  m->font().load();
-  m->code().loadAPI();
-  lua::cartParam = lua::pendingParam;
-
-  const size_t slash = path.find_last_of('/');
-  if (slash != std::string::npos)
-    cartDirectory = path.substr(0, slash);
-
-  if (!loadCart(data.data(), data.size(), *m))
+  switch (request)
   {
-    delete m;
-    m = machine = previous;
+  case lua::Request::LOAD:
+  {
+    Running next;
+    next.path = lua::pendingCart;
+    next.param = lua::pendingParam;
+    next.breadcrumb = lua::pendingBreadcrumb;
+    if (!readFile(next.path, next.image) || !start(m, next))
+      return false;
+    if (previous.size() < 16)
+      previous.push_back(std::move(current));
+    current = std::move(next);
+    return true;
+  }
+  case lua::Request::RESET:
+  {
+    Running again = current;
+    again.param = lua::pendingParam;
+    if (!start(m, again))
+      return false;
+    current = std::move(again);
+    return true;
+  }
+  case lua::Request::BACK:
+  {
+    if (previous.empty())
+      return false;
+    Running back = previous.back();
+    if (!start(m, back))
+      return false;
+    previous.pop_back();
+    current = std::move(back);
+    return true;
+  }
+  default:
     return false;
   }
-
-  delete previous;
-
-  if (m->code().hasInit())
-    m->code().init();
-
-  return true;
 }

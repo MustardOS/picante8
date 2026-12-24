@@ -1,27 +1,3 @@
-local string, math = ...
-
-function all(t)
-  if t == nil then return function() end end
-  local i, last = 1, nil
-  return function()
-    if t[i] == last then i = i + 1 end
-    while t[i] == nil and i <= #t do i = i + 1 end
-    last = t[i]
-    return last
-  end
-end
-
-function add(t, v, i)
-  if t ~= nil then
-    if i ~= nil then
-      table.insert(t, i, v)
-    else
-      t[#t+1] = v
-    end
-    return v
-  end
-end
-
 function foreach(c, f)
   if c ~= nil then
     for value in all(c) do
@@ -35,148 +11,12 @@ function mapdraw(...)
   map(...)
 end
 
-function count(t, v)
-  if t ~= nil then
-    if v == nil then
-      return #t
-    end
-    local n = 0
-    for i = 1, #t do
-      if t[i] == v then
-        n = n + 1
-      end
-    end
-    return n
-  end
-end
-
-function del(t, v)
-  if t ~= nil then
-    local found = false
-    for i = 1, #t do
-      if t[i] == v then
-        found = true
-      end
-      if found then
-        t[i] = t[i+1]
-      end
-    end
-    if found then
-      return v
-    end
-  end
-end
-
-function cocreate(f)
-  return coroutine.create(f)
-end
-
-function yield(...)
-  return coroutine.yield(...)
-end
-
-function coresume(f, ...)
-  return coroutine.resume(f, ...)
-end
-
-function costatus(f)
-  return coroutine.status(f)
-end
-
-function deli(t, i)
-  if t ~= nil and #t > 0 then
-    if i == nil then
-      i = #t
-    end
-    if i >= 1 and i <= #t then
-      return table.remove(t, i)
-    end
-  end
-end
-
-function split(s, sep, convert)
-  local r = {}
-  if s == nil then
-    return r
-  end
-  s = tostring(s)
-  if type(sep) ~= "string" and type(sep) ~= "number" then
-    sep = ","
-  end
-  if convert == nil then
-    convert = true
-  end
-  local function push(x)
-    if convert then
-      local v = tonumber(x)
-      if v ~= nil then
-        x = v
-      end
-    end
-    r[#r+1] = x
-  end
-  if type(sep) == "number" then
-    sep = math.max(1, math.floor(sep))
-    for i = 1, #s, sep do
-      push(string.sub(s, i, i + sep - 1))
-    end
-  elseif sep == "" then
-    for i = 1, #s do
-      push(string.sub(s, i, i))
-    end
-  else
-    local start = 1
-    while true do
-      local a, b = string.find(s, sep, start, true)
-      if a == nil then
-        push(string.sub(s, start))
-        break
-      end
-      push(string.sub(s, start, a - 1))
-      start = b + 1
-    end
-  end
-  return r
-end
-
-function chr(...)
-  local t = {...}
-  for i = 1, select("#", ...) do
-    t[i] = string.char(math.floor(tonumber(t[i]) or 0) % 256)
-  end
-  return table.concat(t)
-end
-
-function ord(s, i, n)
-  if type(s) ~= "string" then
-    return nil
-  end
-  i = math.floor(tonumber(i) or 1)
-  n = math.floor(tonumber(n) or 1)
-  return string.byte(s, i, i + n - 1)
-end
-
-function pack(...)
-  return table.pack(...)
-end
-
-function unpack(t, i, j)
-  return table.unpack(t, i, j)
-end
-
-function inext(t, i)
-  i = (i or 0) + 1
-  local v = t[i]
-  if v ~= nil then
-    return i, v
-  end
-end
-
-function stop()
-end
-
-function resume()
-end
+cocreate = coroutine.create
+coresume = coroutine.resume
+costatus = coroutine.status
+yield = coroutine.yield
+pack = table.pack
+unpack = table.unpack
 
 function folder()
 end
@@ -188,74 +28,10 @@ function ls()
   return {}
 end
 
+dir = ls
+
 function reboot()
   run()
-end
-
-function rrectfill(x, y, w, h, r, c)
-  x, y, w, h = math.floor(x), math.floor(y), math.floor(w), math.floor(h)
-  if w < 1 or h < 1 then return end
-  r = math.max(0, math.min(math.floor(r or 0), math.floor((math.min(w, h) - 1) / 2)))
-  local x0, y0, x1, y1 = x + r, y + r, x + w - 1 - r, y + h - 1 - r
-  rectfill(x0, y, x1, y + h - 1, c)
-  rectfill(x, y0, x + w - 1, y1, c)
-  if r > 0 then
-    circfill(x0, y0, r, c)
-    circfill(x1, y0, r, c)
-    circfill(x0, y1, r, c)
-    circfill(x1, y1, r, c)
-  end
-end
-
-function rrect(x, y, w, h, r, c)
-  x, y, w, h = math.floor(x), math.floor(y), math.floor(w), math.floor(h)
-  if w < 1 or h < 1 then return end
-  r = math.max(0, math.min(math.floor(r or 0), math.floor((math.min(w, h) - 1) / 2)))
-  local x0, y0, x1, y1 = x + r, y + r, x + w - 1 - r, y + h - 1 - r
-  rectfill(x0, y, x1, y, c)
-  rectfill(x0, y + h - 1, x1, y + h - 1)
-  rectfill(x, y0, x, y1)
-  rectfill(x + w - 1, y0, x + w - 1, y1)
-  local dx, dy, e = r, 0, 1 - r
-  while r > 0 and dx >= dy do
-    pset(x1 + dx, y0 - dy) pset(x1 + dy, y0 - dx) pset(x0 - dx, y0 - dy) pset(x0 - dy, y0 - dx)
-    pset(x1 + dx, y1 + dy) pset(x1 + dy, y1 + dx) pset(x0 - dx, y1 + dy) pset(x0 - dy, y1 + dx)
-    dy = dy + 1
-    if e < 0 then e = e + 2 * dy + 1 else dx = dx - 1 e = e + 2 * (dy - dx) + 1 end
-  end
-end
-
-function ovalfill(x0, y0, x1, y1, c)
-  local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-  local rx, ry = math.abs(x1 - x0) / 2 + 0.5, math.abs(y1 - y0) / 2 + 0.5
-  for y = math.floor(math.min(y0, y1)), math.floor(math.max(y0, y1)) do
-    local dy = (y - cy) / ry
-    if dy >= -1 and dy <= 1 then
-      local w = rx * math.sqrt(1 - dy * dy)
-      rectfill(cx - w + 0.5, y, cx + w - 0.5, y, c)
-    end
-  end
-end
-
-function oval(x0, y0, x1, y1, c)
-  local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-  local rx, ry = math.abs(x1 - x0) / 2 + 0.5, math.abs(y1 - y0) / 2 + 0.5
-  for y = math.floor(math.min(y0, y1)), math.floor(math.max(y0, y1)) do
-    local dy = (y - cy) / ry
-    if dy >= -1 and dy <= 1 then
-      local w = rx * math.sqrt(1 - dy * dy)
-      pset(cx - w + 0.5, y, c)
-      pset(cx + w - 0.5, y, c)
-    end
-  end
-  for x = math.floor(math.min(x0, x1)), math.floor(math.max(x0, x1)) do
-    local dx = (x - cx) / rx
-    if dx >= -1 and dx <= 1 then
-      local h = ry * math.sqrt(1 - dx * dx)
-      pset(x, cy - h + 0.5, c)
-      pset(x, cy + h - 0.5, c)
-    end
-  end
 end
 
 -- button and fill pattern glyphs are variables in PICO-8, in both P8SCII and UTF-8 form
@@ -291,37 +67,24 @@ end
 function cstore()
 end
 
-function run()
-  reload()
-  if _init then _init() end
-end
-
 function info()
 end
 
 _ENV["?"] = print
 
-function reset()
-  memset(0x5f00, 0, 0x80)
-  pal()
-  clip()
-  color(6)
-  cursor(0, 0)
-  poke(0x5f54, 0, 0x60, 0x20, 0x80)
-  line()
-  tline(13)
-end
-
-local rawpairs = pairs
-function pairs(t)
-  if t == nil then return function() end end
-  return rawpairs(t)
-end
-
 function _map_display()
 end
 
 function holdframe()
+end
+
+for _, name in pairs({
+  "cd", "mkdir", "export", "import", "install_demos", "keyconfig",
+  "shutdown", "exit", "login", "logout", "bbsreq", "scoresub", "help",
+  "splore", "radio", "backup", "_update_buttons", "_mark_cpu", "_startframe",
+  "set_draw_slice"
+}) do
+  _ENV[name] = info
 end
 
 function serial()

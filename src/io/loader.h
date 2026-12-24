@@ -14,10 +14,7 @@ namespace retro8
     {
     private:
       int valueForHexDigit(char c);
-      retro8::color_t colorFromDigit(char d);
-      retro8::sprite_index_t spriteIndexFromString(const char* c);
-      retro8::sprite_flags_t spriteFlagsFromString(const char* c);
-      uint8_t valueForUint8(const char* c);
+      void readBytes(const std::string& line, size_t from, uint8_t* dest, size_t count, bool lowFirst = false);
 
       template<typename T> std::vector<std::string> loadLines(T& stream);
       bool load(const std::vector<std::string>& lines, Machine& dest);

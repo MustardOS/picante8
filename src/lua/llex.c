@@ -46,7 +46,7 @@ static const char *const luaX_tokens [] = {
     "\\", "..", "...", "==", ">=", "<=", "~=", "!=",
     "+=", "-=", "*=", "/=", "%=",
     "\\=", "..=", "^=", "&=", "|=", "^^=",
-    "<<=", ">>=", ">>>=",
+    "<<=", ">>=", ">>>=", "<<>=", ">><=",
     "<<", ">>", ">>>", "<<>", ">><",
     "::", "<eof>", "<eol>",
     "<number>", "<integer>", "<name>", "<string>"
@@ -216,53 +216,18 @@ static int check_next2 (LexState *ls, const char *set) {
 }
 
 
-/* LUA_NUMBER */
-/*
-** this function is quite liberal in what it accepts, as 'luaO_str2num'
-** will reject ill-formed numerals.
-*/
-static int read_binary (LexState *ls, SemInfo *seminfo) {
-  lua_Number value = 0;
-  lua_Number scale = 1;
-  int fraction = 0;
-  for (;;) {
-    if (ls->current == '0' || ls->current == '1') {
-      if (fraction) {
-        scale /= 2;
-        value += (ls->current - '0') * scale;
-      }
-      else
-        value = value * 2 + (ls->current - '0');
-      next(ls);
-    }
-    else if (ls->current == '.' && !fraction) {
-      fraction = 1;
-      next(ls);
-    }
-    else break;
-  }
-  if (value >= 32768.0)
-    value -= 65536.0 * l_mathop(floor)((value + 32768.0) / 65536.0);
-  if (!fraction || value == l_floor(value)) {
-    seminfo->i = (lua_Integer)value;
-    return TK_INT;
-  }
-  seminfo->r = value;
-  return TK_FLT;
-}
-
 static int read_numeral (LexState *ls, SemInfo *seminfo) {
   TValue obj;
-  int hex = 0;
+  int base = 10;
   int first = ls->current;
   lua_assert(lisdigit(ls->current));
   save_and_next(ls);
   if (first == '0' && check_next2(ls, "bB"))  /* binary? */
-    return read_binary(ls, seminfo);
-  if (first == '0' && check_next2(ls, "xX"))  /* hexadecimal? */
-    hex = 1;
+    base = 2;
+  else if (first == '0' && check_next2(ls, "xX"))  /* hexadecimal? */
+    base = 16;
   for (;;) {
-    if (hex ? lisxdigit(ls->current) : lisdigit(ls->current))
+    if (lisxdigit(ls->current) && luaO_hexavalue(ls->current) < base)
       save_and_next(ls);
     else if (ls->current == '.')
       save_and_next(ls);
@@ -271,24 +236,14 @@ static int read_numeral (LexState *ls, SemInfo *seminfo) {
   save(ls, '\0');
   if (luaO_str2num(luaZ_buffer(ls->buff), &obj) == 0)  /* format error? */
     lexerror(ls, "malformed number", TK_FLT);
-  /* PICO-8 numbers are signed 16.16, so 0xffff is -1 and 0x8000 is -32768 */
   if (ttisinteger(&obj)) {
-    lua_Integer v = ivalue(&obj);
-    if (v < -32768 || v > 32767)
-      v = (lua_Integer)((int16_t)(uint16_t)(v & 0xffff));
-    seminfo->i = v;
+    seminfo->i = ivalue(&obj);
     return TK_INT;
   }
-  else {
-    lua_assert(ttisfloat(&obj));
-    /* the fraction rounds to the nearest 1/65536, so 0.1 is 0x0.199a */
-    lua_Number v = l_mathop(floor)(fltvalue(&obj) * 65536.0 + 0.5) / 65536.0;
-    if (v >= 32768.0 || v < -32768.0)
-      v -= 65536.0 * l_mathop(floor)((v + 32768.0) / 65536.0);
-    seminfo->r = v;
-    return TK_FLT;
-  }
+  seminfo->r = fltvalue(&obj);
+  return TK_FLT;
 }
+
 
 /*
 ** skip a sequence '[=*[' or ']=*]'; if sequence is well formed, return
@@ -538,7 +493,7 @@ static int llex (LexState *ls, SemInfo *seminfo) {
         if (check_next1(ls, '=')) return TK_LE;
         else if (check_next1(ls, '<')) {
           if (check_next1(ls, '=')) return TK_ASSSHL;
-          else if (check_next1(ls, '>')) return TK_ROTL;
+          else if (check_next1(ls, '>')) return check_next1(ls, '=') ? TK_ASSROTL : TK_ROTL;
           return TK_SHL;
         }
         else return '<';
@@ -552,7 +507,7 @@ static int llex (LexState *ls, SemInfo *seminfo) {
             return TK_LSHR;
           }
           else if (check_next1(ls, '=')) return TK_ASSSHR;
-          else if (check_next1(ls, '<')) return TK_ROTR;
+          else if (check_next1(ls, '<')) return check_next1(ls, '=') ? TK_ASSROTR : TK_ROTR;
           return TK_SHR;
         }
         else return '>';

@@ -1015,6 +1015,9 @@ static UnOpr getunopr (int op) {
     case '-': return OPR_MINUS;
     case '~': return OPR_BNOT;
     case '#': return OPR_LEN;
+    case '@': return OPR_PEEK;
+    case '%': return OPR_PEEK2;
+    case '$': return OPR_PEEK4;
     default: return OPR_NOUNOPR;
   }
 }
@@ -1076,67 +1079,12 @@ static const struct {
 ** subexpr -> (simpleexp | unop subexpr) { binop subexpr }
 ** where 'binop' is any binary operator with a priority higher than 'limit'
 */
-static BinOpr subexpr (LexState *ls, expdesc *v, int limit);
-
-
-/* PICO-8 '@a', '%a' and '$a' read memory through peek, peek2 and peek4 */
-static void peekexp (LexState *ls, expdesc *v, const char *name) {
-  FuncState *fs = ls->fs;
-  expdesc arg;
-  int base;
-  int line = ls->linenumber;
-  luaX_next(ls);
-  singlevar_str(ls, v, name);
-  luaK_exp2nextreg(fs, v);
-  base = v->u.info;
-  subexpr(ls, &arg, UNARY_PRIORITY);
-  luaK_exp2nextreg(fs, &arg);
-  init_exp(v, VCALL, luaK_codeABC(fs, OP_CALL, base, 2, 2));
-  luaK_fixline(fs, line);
-  fs->freereg = base + 1;
-}
-
-
-/* PICO-8 '>>>', '<<>' and '>><' call lshr, rotl and rotr */
-static BinOpr callbinexp (LexState *ls, expdesc *v, BinOpr op, int full) {
-  static const char *const names[] = {"lshr", "rotl", "rotr"};
-  FuncState *fs = ls->fs;
-  expdesc fn, v2;
-  BinOpr nextop;
-  int base;
-  int line = ls->linenumber;
-  luaX_next(ls);
-  luaK_exp2nextreg(fs, v);
-  base = v->u.info;
-  singlevar_str(ls, &fn, names[op - OPR_LSHR]);
-  luaK_exp2nextreg(fs, &fn);
-  luaK_codeABC(fs, OP_MOVE, fs->freereg, base, 0);
-  luaK_reserveregs(fs, 1);
-  if (full) {
-    expr(ls, &v2);
-    nextop = OPR_NOBINOPR;
-  }
-  else
-    nextop = subexpr(ls, &v2, priority[op].right);
-  luaK_exp2nextreg(fs, &v2);
-  luaK_codeABC(fs, OP_CALL, base + 1, 3, 2);
-  luaK_fixline(fs, line);
-  luaK_codeABC(fs, OP_MOVE, base, base + 1, 0);
-  fs->freereg = base + 1;
-  init_exp(v, VNONRELOC, base);
-  return nextop;
-}
-
-
 static BinOpr subexpr (LexState *ls, expdesc *v, int limit) {
   BinOpr op;
   UnOpr uop;
   enterlevel(ls);
   uop = getunopr(ls->t.token);
-  if (ls->t.token == '@') peekexp(ls, v, "peek");
-  else if (ls->t.token == '%') peekexp(ls, v, "peek2");
-  else if (ls->t.token == '$') peekexp(ls, v, "peek4");
-  else if (uop != OPR_NOUNOPR) {
+  if (uop != OPR_NOUNOPR) {
     int line = ls->linenumber;
     luaX_next(ls);
     subexpr(ls, v, UNARY_PRIORITY);
@@ -1149,10 +1097,6 @@ static BinOpr subexpr (LexState *ls, expdesc *v, int limit) {
     expdesc v2;
     BinOpr nextop;
     int line = ls->linenumber;
-    if (op >= OPR_LSHR) {
-      op = callbinexp(ls, v, op, 0);
-      continue;
-    }
     luaX_next(ls);
     luaK_infix(ls->fs, op, v);
     /* read sub-expression with higher priority */
@@ -1274,6 +1218,10 @@ static BinOpr op_for_compound_assign(Token r)
     return OPR_SHR;
   case TK_ASSLSHR:
     return OPR_LSHR;
+  case TK_ASSROTL:
+    return OPR_ROTL;
+  case TK_ASSROTR:
+    return OPR_ROTR;
   default:
     return OPR_NOBINOPR;
   }
@@ -1329,12 +1277,6 @@ static void compound_assign_op(LexState *ls, expdesc *v) {
   expdesc e = *v, v2;
   BinOpr op = op_for_compound_assign(ls->t);
   luaK_reserveregs(fs, fs->freereg - fs->nactvar); /* reserve all registers needed by the lvalue */
-  if (op >= OPR_LSHR) {  /* '>>>=' is a call */
-    callbinexp(ls, &e, op, 1);
-    luaK_setoneret(ls->fs, &e);
-    luaK_storevar(ls->fs, v, &e);
-    return;
-  }
   luaX_next(ls);
   line = ls->linenumber;
   enterlevel(ls);
@@ -1717,7 +1659,7 @@ static void localstat (LexState *ls) {
   op = op_for_compound_assign(ls->t);
   if (testnext(ls, '='))
     nexps = explist(ls, &e);
-  else if (nvars == 1 && op != OPR_NOBINOPR && op < OPR_LSHR) {  /* PICO-8 'local x += y' */
+  else if (nvars == 1 && op != OPR_NOBINOPR) {  /* PICO-8 'local x += y' */
     expdesc v2;
     int line = ls->linenumber;
     singlevar_ts(ls, &e, name);  /* the outer 'x', the new local is not active yet */

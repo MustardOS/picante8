@@ -40,6 +40,23 @@
   (gkey(cast(Node *, cast(char *, (v)) - offsetof(Node, i_val))))
 
 
+#define luaH_slot(x)	((((unsigned int)(x) >> 16) | ((unsigned int)(x) << 16)) - 1u)
+
+
+static inline const TValue *luaH_findshortstr (const Table *t, const TString *key) {
+  const Node *n = gnode(t, lmod(key->hash, sizenode(t)));
+  for (;;) {
+    int nx;
+    if (ttisshrstring(gkey(n)) && tsvalue(gkey(n)) == key)
+      return gval(n);
+    nx = gnext(n);
+    if (nx == 0)
+      return luaO_nilobject;
+    n += nx;
+  }
+}
+
+
 LUAI_FUNC const TValue *luaH_getint (Table *t, lua_Integer key);
 LUAI_FUNC void luaH_setint (lua_State *L, Table *t, lua_Integer key,
                                                     TValue *value);

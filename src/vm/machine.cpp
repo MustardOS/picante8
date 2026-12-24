@@ -1,11 +1,79 @@
 #include <cstring>
 #include <vector>
 #include "machine.h"
+#include "raster.h"
 
 #include <algorithm>
-#include <sstream>
+#include <cmath>
 
 using namespace retro8;
+using raster::put;
+using raster::dot;
+using raster::span;
+
+Machine::Target Machine::target()
+{
+  const auto* clip = _memory.clipRect();
+  const auto* camera = _memory.camera();
+  Target t;
+  t.pixels = reinterpret_cast<uint8_t*>(_memory.screenData());
+  t.cx = camera->x();
+  t.cy = camera->y();
+  t.x0 = clip->x0;
+  t.y0 = clip->y0;
+  t.x1 = std::min<coord_t>(clip->x1, gfx::SCREEN_WIDTH);
+  t.y1 = std::min<coord_t>(clip->y1, gfx::SCREEN_HEIGHT);
+  return t;
+}
+
+namespace
+{
+  constexpr uint16_t SPREAD[16] = {
+    0x0000, 0xf000, 0x0f00, 0xff00, 0x00f0, 0xf0f0, 0x0ff0, 0xfff0, 0x000f, 0xf00f, 0x0f0f, 0xff0f, 0x00ff, 0xf0ff, 0x0fff, 0xffff
+  };
+
+  constexpr uint8_t FILL_TRANSPARENT = 0x01, FILL_SPRITES = 0x02, FILL_GLOBAL = 0x04;
+
+  void around(const Machine::Target& t, const Machine::Brush& brush, coord_t x0, coord_t x1, coord_t y)
+  {
+    span(t, brush, t.x0, x0 - 1, y);
+    span(t, brush, x1 + 1, t.x1 - 1, y);
+  }
+}
+
+Machine::Brush Machine::brush(color_t color, bool plain)
+{
+  const uint8_t* ram = _memory.base();
+  const uint8_t* fill = ram + address::FILL_PATTERN;
+  const gfx::palette_t* palette = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX);
+  const uint16_t pattern = plain ? 0 : uint16_t(fill[0] | (fill[1] << 8));
+  const uint8_t planes = bitplanes();
+
+  uint8_t low = palette->get(color_t(color & 0x0f)), high = palette->get(color_t((color >> 4) & 0x0f));
+  if (fill[2] & FILL_GLOBAL)
+  {
+    const uint8_t both = ram[0x5f60 + low];
+    low = both & 0x0f;
+    high = both >> 4;
+  }
+
+  uint16_t mask = 0xffff;
+  if (planes)
+  {
+    low &= planes >> 4;
+    high &= planes >> 4;
+    mask = uint16_t((planes & 0x0f) * 0x1111);
+  }
+
+  Brush out;
+  for (int line = 0; line < 4; ++line)
+  {
+    const uint16_t set = pattern ? SPREAD[(pattern >> (12 - line * 4)) & 0x0f] : 0;
+    out.value[line] = uint16_t((low * 0x1111 & ~set) | (high * 0x1111 & set));
+    out.mask[line] = (fill[2] & FILL_TRANSPARENT) ? uint16_t(mask & ~set) : mask;
+  }
+  return out;
+}
 
 void Machine::color(color_t color)
 {
@@ -15,11 +83,7 @@ void Machine::color(color_t color)
 
 void Machine::cls(color_t color)
 {
-  color = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX)->get(color);
-  gfx::color_byte_t value = gfx::color_byte_t(color, color);
-
-  auto* data = _memory.screenData();
-  memset(data, value.value, gfx::BYTES_PER_SCREEN);
+  memset(_memory.screenData(), (color & 0x0f) * 0x11, gfx::BYTES_PER_SCREEN);
 
   _memory.clipRect()->reset();
   *_memory.cursor() = { 0, 0 };
@@ -27,34 +91,8 @@ void Machine::cls(color_t color)
 
 void Machine::pset(coord_t x, coord_t y, color_t color)
 {
-  auto* clip = _memory.clipRect();
-  x -= memory().camera()->x();
-  y -= memory().camera()->y();
-
-  if (x >= clip->x0 && x < clip->x1 && y >= clip->y0 && y < clip->y1)
-  {
-    color = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX)->get(color_t(color % gfx::COLOR_COUNT));
-    plot(_memory.screenData(0, y), x, color, bitplanes());
-  }
-}
-
-/* fillp: pattern bit 15 is the top left pixel of each 4x4 cell; a set bit draws the high nibble, or nothing when transparent */
-int Machine::patterned(coord_t x, coord_t y, color_t color)
-{
-  const uint8_t* fill = _memory.base() + address::FILL_PATTERN;
-  const uint16_t pattern = fill[0] | (fill[1] << 8);
-
-  if (pattern & (0x8000 >> (((y & 3) << 2) | (x & 3))))
-    return (fill[2] & 1) ? -1 : (color >> 4) & 0x0f;
-  return color & 0x0f;
-}
-
-void Machine::fill(coord_t x, coord_t y, color_t color)
-{
-  const int c = patterned(x - memory().camera()->x(), y - memory().camera()->y(), color);
-
-  if (c >= 0)
-    pset(x, y, color_t(c));
+  const Target t = target();
+  dot(t, brush(color), x - t.cx, y - t.cy);
 }
 
 color_t Machine::pget(coord_t x, coord_t y)
@@ -67,537 +105,491 @@ color_t Machine::pget(coord_t x, coord_t y)
   return _memory.screenData(x, y)->get(x);
 }
 
+namespace
+{
+  template<typename Plot> void walk(coord_t a0, coord_t b0, coord_t a1, coord_t b1, coord_t first, coord_t last, bool tall, Plot plot)
+  {
+    if (a0 > a1)
+    {
+      std::swap(a0, a1);
+      std::swap(b0, b1);
+    }
+
+    const int64_t rise = int64_t(b1 - b0) * 65536, run = std::max(1, a1 - a0);
+    const int64_t step = rise >= 0 || tall ? rise / run : -((-rise + run - 1) / run);
+    int64_t at = int64_t(b0) * 65536 + 0x8000;
+
+    if (a0 < first)
+    {
+      at += step * (first - a0);
+      a0 = first;
+    }
+    for (a1 = std::min(a1, last - 1); a0 <= a1; ++a0, at += step)
+      plot(a0, coord_t(at >> 16));
+  }
+}
+
 void Machine::line(coord_t x0, coord_t y0, coord_t x1, coord_t y1, color_t color)
 {
-  // vertical
+  const Target t = target();
+  const Brush b = brush(color);
+
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
+
   if (y0 == y1)
-  {
-    if (x0 > x1) std::swap(x0, x1);
-
-    for (coord_t x = x0; x <= x1; ++x)
-      fill(x, y0, color);
-  }
-  // horizontal
-  else if (x0 == x1)
-  {
-    if (y0 > y1) std::swap(y0, y1);
-
-    for (coord_t y = y0; y <= y1; ++y)
-      fill(x0, y, color);
-  }
+    span(t, b, std::min(x0, x1), std::max(x0, x1), y0);
+  else if (std::abs(x1 - x0) >= std::abs(y1 - y0))
+    walk(x0, y0, x1, y1, t.x0, t.x1, false, [&](coord_t x, coord_t y) { dot(t, b, x, y); });
   else
-  {
-    coord_t dx = abs(x1 - x0);
-    coord_t sx = x0 < x1 ? 1 : -1;
-    coord_t dy = -abs(y1 - y0);
-    coord_t sy = y0 < y1 ? 1 : -1;
-    coord_t err = dx + dy;
-
-    while (true)
-    {
-      fill(x0, y0, color);
-
-      if (x0 == x1 && y0 == y1)
-        break;
-
-      coord_t err2 = 2 * err;
-
-      if (err2 >= dy)
-      {
-        err += dy;
-        x0 += sx;
-      }
-
-      if (err2 <= dx)
-      {
-        err += dx;
-        y0 += sy;
-      }
-    }
-  }
-
-  // TODO: shouldn't be updated when invoked from other primitives, eg rect
-  _state.lastLineEnd.x = x1;
-  _state.lastLineEnd.y = y1;
+    walk(y0, x0, y1, x1, t.y0, t.y1, true, [&](coord_t y, coord_t x) { dot(t, b, x, y); });
 }
 
 void Machine::rect(coord_t x0, coord_t y0, coord_t x1, coord_t y1, color_t color)
 {
-  line(x0, y0, x1, y0, color);
-  line(x1, y0, x1, y1, color);
-  line(x0, y1, x1, y1, color);
-  line(x0, y1, x0, y0, color);
-}
-
-void Machine::rectfill(coord_t x0, coord_t y0, coord_t x1, coord_t y1, color_t color)
-{
-#if R8_OPTS_ENABLED
-
-  /* compute directly actual bounding box and set the rect without invoking pset */
-
-  auto* clip = _memory.clipRect();
-  auto cx = memory().camera()->x(), cy = memory().camera()->y();
+  const Target t = target();
+  const Brush b = brush(color);
 
   if (x0 > x1) std::swap(x0, x1);
   if (y0 > y1) std::swap(y0, y1);
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
 
-  x0 -= cx;
-  y0 -= cy;
-  x1 -= cx;
-  y1 -= cy;
-
-  x0 = std::max(x0, coord_t(clip->x0));
-  x1 = std::min(x1, coord_t(clip->x1 - 1));
-  y0 = std::max(y0, coord_t(clip->y0));
-  y1 = std::min(y1, coord_t(clip->y1 - 1));
-
-  auto* palette = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX);
-  const uint8_t* fill = _memory.base() + address::FILL_PATTERN;
-
-  const uint8_t mask = bitplanes();
-
-  if (!fill[0] && !fill[1] && !mask)
+  span(t, b, x0, x1, y0);
+  span(t, b, x0, x1, y1);
+  for (coord_t y = std::max(y0 + 1, t.y0), end = std::min(y1, t.y1); y < end; ++y)
   {
-    /* an odd first or even last pixel shares its byte, everything between is whole bytes */
-    const color_t solid = palette->get(color_t(color & 0x0f));
-    const uint8_t pair = uint8_t(solid | (solid << 4));
-
-    for (coord_t y = y0; y <= y1; ++y)
-    {
-      gfx::color_byte_t* row = _memory.screenData(0, y);
-      coord_t x = x0;
-      if (x <= x1 && (x & 1))
-        row[x >> 1].high(solid), ++x;
-      if (x1 >= x + 1)
-      {
-        const coord_t bytes = (x1 + 1 - x) >> 1;
-        memset(row + (x >> 1), pair, bytes);
-        x += bytes * 2;
-      }
-      if (x <= x1)
-        row[x >> 1].low(solid);
-    }
-    return;
-  }
-
-  for (coord_t y = y0; y <= y1; ++y)
-    for (coord_t x = x0; x <= x1; ++x)
-    {
-      const int c = patterned(x, y, color);
-      if (c >= 0)
-        plot(_memory.screenData(0, y), x, palette->get(color_t(c)), mask);
-    }
-#else
-  for (coord_t y = y0; y <= y1; ++y)
-    for (coord_t x = x0; x <= x1; ++x)
-      fill(x, y, color);
-#endif
-}
-
-void Machine::circHelper(coord_t xc, coord_t yc, coord_t x, coord_t y, color_t color)
-{
-  fill(xc + x, yc + y, color);
-  fill(xc - x, yc + y, color);
-  fill(xc + x, yc - y, color);
-  fill(xc - x, yc - y, color);
-  fill(xc + y, yc + x, color);
-  fill(xc - y, yc + x, color);
-  fill(xc + y, yc - x, color);
-  fill(xc - y, yc - x, color);
-}
-
-void Machine::circ(coord_t xc, coord_t yc, amount_t r, color_t color)
-{
-  if (r < 0)
-    return;
-
-  //TODO: not identical to pico-8 but acceptable for now
-  coord_t x = 0, y = r;
-  float d = 3 - 2 * r;
-  circHelper(xc, yc, x, y, color);
-
-  while (y >= x)
-  {
-    x++;
-
-    if (d > 0)
-    {
-      y--;
-      d = d + 4 * (x - y) + 5;
-    }
-    else
-      d = d + 4 * x + 3;
-
-    circHelper(xc, yc, x, y, color);
+    dot(t, b, x0, y);
+    dot(t, b, x1, y);
   }
 }
 
-void Machine::circFillHelper(coord_t xc, coord_t yc, coord_t x, coord_t y, color_t col)
+void Machine::rectfill(coord_t x0, coord_t y0, coord_t x1, coord_t y1, color_t color, bool inverted)
 {
-  //TODO: totally inefficient
-  rectfill(xc - x, yc - y, xc + x, yc + y, col);
-  rectfill(xc - y, yc - x, xc + y, yc + x, col);
-}
+  const Target t = target();
+  const Brush b = brush(color);
 
+  if (x0 > x1) std::swap(x0, x1);
+  if (y0 > y1) std::swap(y0, y1);
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
 
-/* the union of the rectangles circFillHelper would fill, drawn as one span per row */
-void Machine::circfill(coord_t xc, coord_t yc, amount_t r, color_t color, bool inverted)
-{
-  if (r < 0)
-    return;
-  if (r > 0x7fff)
-    r = 0x7fff;
-
-  std::vector<coord_t> half(r + 2, -1);
-  auto widen = [&half](coord_t row, coord_t width) {
-    if (row >= 0 && row < (coord_t)half.size() && width > half[row])
-      half[row] = width;
-  };
-
-  coord_t x = 0, y = r;
-  float d = 3 - 2 * r;
-  widen(y, x);
-  widen(x, y);
-
-  while (y >= x)
-  {
-    x++;
-
-    if (d > 0)
-    {
-      y--;
-      d = d + 3 * (x - y) + 5;
-    }
-    else
-      d = d + 3 * x + 3;
-
-    widen(y, x);
-    widen(x, y);
-  }
-
-  for (coord_t row = (coord_t)half.size() - 2; row >= 0; --row)
-    if (half[row + 1] > half[row])
-      half[row] = half[row + 1];
-
-  /* inverted fills every row of the clip area except the circle's own span */
   if (inverted)
   {
-    const auto* clip = _memory.clipRect();
-    const coord_t cx = memory().camera()->x(), cy = memory().camera()->y();
-    const coord_t left = clip->x0 + cx, right = clip->x1 - 1 + cx;
-
-    for (coord_t y = clip->y0 + cy; y < clip->y1 + cy; ++y)
-    {
-      const coord_t row = std::abs(y - yc);
-      if (row > r || half[row] < 0)
-        rectfill(left, y, right, y, color);
+    for (coord_t y = t.y0; y < t.y1; ++y)
+      if (y < y0 || y > y1)
+        span(t, b, t.x0, t.x1 - 1, y);
       else
-      {
-        if (xc - half[row] > left)
-          rectfill(left, y, xc - half[row] - 1, y, color);
-        if (xc + half[row] < right)
-          rectfill(xc + half[row] + 1, y, right, y, color);
-      }
-    }
+        around(t, b, x0, x1, y);
     return;
   }
 
-  for (coord_t row = 0; row <= r; ++row)
+  for (coord_t y = std::max(y0, t.y0), end = std::min(y1 + 1, t.y1); y < end; ++y)
+    span(t, b, x0, x1, y);
+}
+
+namespace
+{
+  template<typename Step> void eighth(coord_t r, Step step)
   {
-    if (half[row] < 0)
-      continue;
-    rectfill(xc - half[row], yc + row, xc + half[row], yc + row, color);
-    if (row)
-      rectfill(xc - half[row], yc - row, xc + half[row], yc - row, color);
+    int64_t d = 3 - 2 * int64_t(r);
+    for (coord_t x = 0, y = r; x <= y; ++x)
+    {
+      const bool inward = d > 0;
+      step(x, y, inward || x + 1 > y);
+      if (inward)
+      {
+        --y;
+        d += 4 * int64_t(x - y) + 6;
+      }
+      else
+        d += 4 * int64_t(x) + 6;
+    }
   }
 }
 
-/* the part of a w by h block at x, y that the camera and clip leave on screen, as offsets into the block */
-bool Machine::visible(coord_t& x, coord_t& y, coord_t w, coord_t h, coord_t& x0, coord_t& y0, coord_t& x1, coord_t& y1)
+void Machine::circ(coord_t x0, coord_t y0, coord_t x1, coord_t y1, amount_t r, color_t color)
 {
-  const auto* clip = _memory.clipRect();
-  x -= _memory.camera()->x();
-  y -= _memory.camera()->y();
+  const Target t = target();
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
+  if (r < 0 || x1 + r < t.x0 || x0 - r >= t.x1 || y1 + r < t.y0 || y0 - r >= t.y1)
+    return;
 
-  x0 = std::max<coord_t>(0, coord_t(clip->x0) - x);
-  y0 = std::max<coord_t>(0, coord_t(clip->y0) - y);
-  x1 = std::min<coord_t>(w, std::min<coord_t>(clip->x1, gfx::SCREEN_WIDTH) - x);
-  y1 = std::min<coord_t>(h, std::min<coord_t>(clip->y1, gfx::SCREEN_HEIGHT) - y);
-  return x0 < x1 && y0 < y1;
+  const Brush b = brush(color);
+  eighth(r, [&](coord_t x, coord_t y, bool) {
+    dot(t, b, x1 + x, y1 + y);
+    dot(t, b, x0 - x, y1 + y);
+    dot(t, b, x1 + x, y0 - y);
+    dot(t, b, x0 - x, y0 - y);
+    dot(t, b, x1 + y, y1 + x);
+    dot(t, b, x0 - y, y1 + x);
+    dot(t, b, x1 + y, y0 - x);
+    dot(t, b, x0 - y, y0 - x);
+  });
+}
+
+void Machine::circfill(coord_t x0, coord_t y0, coord_t x1, coord_t y1, amount_t r, color_t color, bool inverted)
+{
+  const Target t = target();
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
+  if (r < 0 || (!inverted && (x1 + r < t.x0 || x0 - r >= t.x1 || y1 + r < t.y0 || y0 - r >= t.y1)))
+    return;
+
+  const Brush b = brush(color);
+  const auto row = [&](coord_t offset, coord_t half) {
+    if (inverted)
+    {
+      around(t, b, x0 - half, x1 + half, y1 + offset);
+      if (offset || y0 != y1)
+        around(t, b, x0 - half, x1 + half, y0 - offset);
+    }
+    else
+    {
+      span(t, b, x0 - half, x1 + half, y1 + offset);
+      if (offset || y0 != y1)
+        span(t, b, x0 - half, x1 + half, y0 - offset);
+    }
+  };
+
+  eighth(r, [&](coord_t x, coord_t y, bool last) {
+    row(x, y);
+    if (last && y > x)
+      row(y, x);
+  });
+
+  if (inverted)
+    for (coord_t y = t.y0; y < t.y1; ++y)
+      if (y < y0 - r || y > y1 + r)
+        span(t, b, t.x0, t.x1 - 1, y);
+}
+
+namespace
+{
+  template<typename Plot> void quarter(coord_t a, coord_t b, Plot plot)
+  {
+    const double w = std::max(double(a), 1e-9), h = std::max(double(b), 1e-9);
+    const double diagonal = std::sqrt(w * w + h * h);
+    const double columns = w * w / diagonal + 0.5, rows = h * h / diagonal + 0.5;
+
+    for (coord_t x = 0; x <= a && x < columns; ++x)
+      plot(x, coord_t(h * std::sqrt(std::max(0.0, 1.0 - (x / w) * (x / w))) + 0.5));
+    for (coord_t y = 0; y <= b && y < rows; ++y)
+      plot(coord_t(w * std::sqrt(std::max(0.0, 1.0 - (y / h) * (y / h))) + 0.5), y);
+  }
+}
+
+void Machine::oval(coord_t x0, coord_t y0, coord_t x1, coord_t y1, color_t color)
+{
+  const Target t = target();
+  const Brush brush = this->brush(color);
+
+  if (x0 > x1) std::swap(x0, x1);
+  if (y0 > y1) std::swap(y0, y1);
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
+  if (x1 < t.x0 || x0 >= t.x1 || y1 < t.y0 || y0 >= t.y1)
+    return;
+
+  const coord_t a = (x1 - x0) / 2, b = (y1 - y0) / 2;
+  quarter(a, b, [&](coord_t x, coord_t y) {
+    dot(t, brush, x0 + a - x, y0 + b - y);
+    dot(t, brush, x1 - a + x, y0 + b - y);
+    dot(t, brush, x0 + a - x, y1 - b + y);
+    dot(t, brush, x1 - a + x, y1 - b + y);
+  });
+}
+
+void Machine::ovalfill(coord_t x0, coord_t y0, coord_t x1, coord_t y1, color_t color, bool inverted)
+{
+  const Target t = target();
+  const Brush brush = this->brush(color);
+
+  if (x0 > x1) std::swap(x0, x1);
+  if (y0 > y1) std::swap(y0, y1);
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
+  if (!inverted && (x1 < t.x0 || x0 >= t.x1 || y1 < t.y0 || y0 >= t.y1))
+    return;
+
+  const coord_t a = (x1 - x0) / 2, b = (y1 - y0) / 2;
+  _half.assign(b + 1, -1);
+  quarter(a, b, [&](coord_t x, coord_t y) { _half[y] = std::max(_half[y], x); });
+
+  for (coord_t y = t.y0; y < t.y1; ++y)
+  {
+    const coord_t offset = y <= y0 + b ? y0 + b - y : y - (y1 - b);
+    if (offset >= 0 && offset <= b && _half[offset] >= 0)
+    {
+      if (inverted)
+        around(t, brush, x0 + a - _half[offset], x1 - a + _half[offset], y);
+      else
+        span(t, brush, x0 + a - _half[offset], x1 - a + _half[offset], y);
+    }
+    else if (inverted)
+      span(t, brush, t.x0, t.x1 - 1, y);
+  }
+}
+
+Machine::Ink Machine::ink(bool mapped)
+{
+  const uint8_t* ram = _memory.base();
+  const uint8_t* fill = ram + address::FILL_PATTERN;
+  const gfx::palette_t* palette = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX);
+  const uint8_t planes = bitplanes();
+  static constexpr uint8_t UNTOUCHED[16] = { 0x10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+  Ink out;
+  out.patterned = (fill[2] & FILL_SPRITES) != 0;
+  out.plain = !planes && !out.patterned && std::memcmp(ram + address::PALETTES, UNTOUCHED, sizeof(UNTOUCHED)) == 0;
+  out.pattern = out.patterned ? uint16_t(fill[0] | (fill[1] << 8)) : 0;
+  if (out.plain)
+    return out;
+
+  for (int i = 0; i < 16; ++i)
+  {
+    uint8_t low = palette->get(color_t(i)), high = low;
+    if (out.patterned)
+    {
+      if (!mapped)
+        low = uint8_t(i);
+      high = ram[0x5f60 + low] >> 4;
+      low = ram[0x5f60 + low] & 0x0f;
+    }
+    const uint8_t mask = palette->transparent(color_t(i)) ? 0 : (planes ? planes & 0x0f : 0x0f);
+    const uint8_t keep = planes ? planes >> 4 : 0x0f;
+    out.value[i] = low & keep;
+    out.value[i + 16] = high & keep;
+    out.mask[i] = mask;
+    out.mask[i + 16] = (fill[2] & FILL_TRANSPARENT) ? 0 : mask;
+  }
+  return out;
+}
+
+namespace
+{
+  inline void inkDot(uint8_t* row, const Machine::Ink& ink, coord_t x, coord_t y, uint8_t colour)
+  {
+    const int to = (x & 1) * 4;
+    if (ink.plain)
+    {
+      if (colour)
+        put(row[x >> 1], uint8_t(colour << to), uint8_t(0x0f << to));
+      return;
+    }
+    if (ink.pattern & (0x8000 >> (((y & 3) << 2) | (x & 3))))
+      colour |= 0x10;
+    put(row[x >> 1], uint8_t(ink.value[colour] << to), uint8_t(ink.mask[colour] << to));
+  }
+
+  inline void inkEight(uint8_t* row, const Machine::Ink& ink, coord_t x, coord_t y, uint32_t pixels, coord_t from, coord_t to)
+  {
+    uint32_t mask;
+    if (ink.plain)
+    {
+      mask = pixels | (pixels >> 1);
+      mask = ((mask | (mask >> 2)) & 0x11111111) * 15;
+    }
+    else
+    {
+      const uint32_t set = ink.pattern ? uint32_t((ink.pattern << ((y & 3) * 4)) & 0xf000) >> 12 : 0;
+      uint32_t value = 0;
+      mask = 0;
+      for (int i = 0; i < 8; ++i)
+      {
+        const uint8_t colour = uint8_t(((pixels >> (i * 4)) & 0x0f) | (((set >> (3 - ((x + i) & 3))) & 1) << 4));
+        value |= uint32_t(ink.value[colour]) << (i * 4);
+        mask |= uint32_t(ink.mask[colour]) << (i * 4);
+      }
+      pixels = value;
+    }
+
+    if (from > 0 || to < 8)
+      mask &= uint32_t(((uint64_t(1) << ((to - from) * 4)) - 1) << (from * 4));
+
+    const int shift = (x & 1) * 4;
+    uint64_t wideMask = uint64_t(mask) << shift, wideValue = uint64_t(pixels) << shift;
+    for (coord_t at = x >> 1; wideMask; ++at, wideMask >>= 8, wideValue >>= 8)
+      if (wideMask & 0xff)
+        put(row[at], uint8_t(wideValue), uint8_t(wideMask));
+  }
+
+  inline uint32_t eightPixels(const uint8_t* source, bool flip)
+  {
+    uint32_t pixels = source[0] | (source[1] << 8) | (source[2] << 16) | (uint32_t(source[3]) << 24);
+    if (flip)
+    {
+      pixels = ((pixels >> 4) & 0x0f0f0f0f) | ((pixels & 0x0f0f0f0f) << 4);
+      pixels = ((pixels >> 8) & 0x00ff00ff) | ((pixels & 0x00ff00ff) << 8);
+      pixels = (pixels >> 16) | (pixels << 16);
+    }
+    return pixels;
+  }
+
+  void sprite(const Machine::Target& t, const Machine::Ink& ink, const uint8_t* source, coord_t x, coord_t y, coord_t w, coord_t h, bool flipX, bool flipY)
+  {
+    const coord_t top = std::max(y, t.y0), bottom = std::min(y + h, t.y1);
+    if (x >= t.x1 || x + w <= t.x0)
+      return;
+
+    for (coord_t line = top; line < bottom; ++line)
+    {
+      const uint8_t* from = source + (flipY ? h - 1 - (line - y) : line - y) * gfx::SPRITE_SHEET_PITCH;
+      uint8_t* row = t.pixels + line * gfx::SCREEN_PITCH;
+
+      if (w == 8)
+      {
+        inkEight(row, ink, x, line, eightPixels(from, flipX), std::max(0, t.x0 - x), std::min(8, t.x1 - x));
+        continue;
+      }
+
+      for (coord_t at = std::max(0, t.x0 - x), end = std::min(w, t.x1 - x); at < end;)
+      {
+        const coord_t column = flipX ? w - 1 - at : at;
+        if (end - at >= 8 && (flipX ? (column & 7) == 7 : (column & 7) == 0))
+        {
+          inkEight(row, ink, x + at, line, eightPixels(from + (column >> 3) * 4, flipX), 0, 8);
+          at += 8;
+          continue;
+        }
+        inkDot(row, ink, x + at, line, (from[column >> 1] >> ((column & 1) * 4)) & 0x0f);
+        ++at;
+      }
+    }
+  }
 }
 
 void Machine::spr(index_t idx, coord_t x, coord_t y)
 {
-  coord_t x0, y0, x1, y1;
-  if (!visible(x, y, gfx::SPRITE_WIDTH, gfx::SPRITE_HEIGHT, x0, y0, x1, y1))
-    return;
-
-  const gfx::sprite_t* sprite = _memory.spriteAt(idx);
-  const gfx::palette_t* palette = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX);
-  const uint8_t mask = bitplanes();
-
-  for (coord_t ty = y0; ty < y1; ++ty)
-  {
-    gfx::color_byte_t* row = _memory.screenData(0, y + ty);
-    for (coord_t tx = x0; tx < x1; ++tx)
-    {
-      const color_t color = sprite->get(tx, ty);
-      if (!palette->transparent(color))
-        plot(row, x + tx, palette->get(color), mask);
-    }
-  }
+  const Target t = target();
+  sprite(t, ink(), reinterpret_cast<const uint8_t*>(_memory.spriteAt(idx)), x - t.cx, y - t.cy, gfx::SPRITE_WIDTH, gfx::SPRITE_HEIGHT, false, false);
 }
 
-void Machine::spr(index_t idx, coord_t bx, coord_t by, float sw, float sh, bool flipX, bool flipY)
+void Machine::spr(index_t idx, coord_t x, coord_t y, float sw, float sh, bool flipX, bool flipY)
 {
-  const gfx::palette_t* palette = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX);
+  const Target t = target();
+  const coord_t w = std::min<coord_t>(sw * gfx::SPRITE_WIDTH, gfx::SPRITE_SHEET_WIDTH - (idx % gfx::SPRITES_PER_SPRITE_SHEET_ROW) * gfx::SPRITE_WIDTH);
+  const coord_t h = std::min<coord_t>(sh * gfx::SPRITE_HEIGHT, gfx::SPRITE_SHEET_HEIGHT - (idx / gfx::SPRITES_PER_SPRITE_SHEET_ROW) * gfx::SPRITE_HEIGHT);
 
-  coord_t w = sw * gfx::SPRITE_WIDTH;
-  coord_t h = sh * gfx::SPRITE_HEIGHT;
+  if (w > 0 && h > 0)
+    sprite(t, ink(), reinterpret_cast<const uint8_t*>(_memory.spriteAt(idx)), x - t.cx, y - t.cy, w, h, flipX, flipY);
+}
 
-  /* we bypass spriteAt since we can use directly the address */
-  const gfx::color_byte_t* base = reinterpret_cast<const gfx::color_byte_t*>(_memory.spriteAt(idx));
-
-  /* walk the destination that stays on screen and read back the source pixel each one shows */
-  coord_t x0, y0, x1, y1;
-  if (w <= 0 || h <= 0 || !visible(bx, by, w, h, x0, y0, x1, y1))
-    return;
-  const uint8_t mask = bitplanes();
-
-  for (coord_t fy = y0; fy < y1; ++fy)
+namespace
+{
+  struct Sampler
   {
-    const coord_t y = flipY ? (h - fy - 1) : fy;
-    const gfx::color_byte_t* source = base + y * gfx::SPRITE_SHEET_PITCH;
-    gfx::color_byte_t* row = _memory.screenData(0, by + fy);
+    int64_t start, step;
+    coord_t first, last;
 
-    for (coord_t fx = x0; fx < x1; ++fx)
+    Sampler(coord_t from, coord_t size, coord_t target, coord_t sheet, bool flip)
     {
-      const coord_t x = flipX ? (w - fx - 1) : fx;
-      const color_t color = source[x >> 1].get(x & 1);
-
-      if (!palette->transparent(color))
-        plot(row, bx + fx, palette->get(color), mask);
+      const int64_t low = int64_t(std::max(from, 0)) << 16, high = int64_t(std::min(from + size, sheet)) * 65536;
+      step = (int64_t(size) << 16) / target;
+      start = int64_t(from) * 65536 + step / 2;
+      first = start < 0 ? coord_t((-start + step - 1) / step) : 0;
+      start += step * first;
+      last = start < high ? coord_t(std::min<int64_t>(target, first + (high - start + step - 1) / step)) : first;
+      if (flip)
+      {
+        start = high - (start - low) - 1;
+        step = -step;
+      }
+      start -= step * first;
     }
-  }
+
+    coord_t operator()(coord_t at) const { return coord_t((start + step * at) >> 16); }
+  };
 }
 
 void Machine::sspr(coord_t sx, coord_t sy, coord_t sw, coord_t sh, coord_t dx, coord_t dy, coord_t dw, coord_t dh, bool flipX, bool flipY)
 {
-  const gfx::palette_t* palette = _memory.paletteAt(gfx::DRAW_PALETTE_INDEX);
-
-  if (dw <= 0 || dh <= 0)
+  if (dw < 0)
+  {
+    dw = -dw;
+    dx -= dw;
+    flipX = !flipX;
+  }
+  if (dh < 0)
+  {
+    dh = -dh;
+    dy -= dh;
+    flipY = !flipY;
+  }
+  if (sw <= 0 || sh <= 0 || sw > (coord_t)gfx::SPRITE_SHEET_WIDTH || sh > (coord_t)gfx::SPRITE_SHEET_HEIGHT || dw == 0 || dh == 0)
     return;
 
-  const float xr = sw / float(dw);
-  const float yr = sh / float(dh);
+  const Target t = target();
+  dx -= t.cx;
+  dy -= t.cy;
 
-  /* each target pixel samples the sheet from the far edge when flipped, and outside the sheet reads colour 0 */
-  for (coord_t y = 0; y < dh; ++y)
+  const Sampler across(sx, sw, dw, gfx::SPRITE_SHEET_WIDTH, flipX), down(sy, sh, dh, gfx::SPRITE_SHEET_HEIGHT, flipY);
+  const coord_t left = std::max(across.first, t.x0 - dx), right = std::min(across.last, t.x1 - dx);
+  const coord_t top = std::max(down.first, t.y0 - dy), bottom = std::min(down.last, t.y1 - dy);
+  if (left >= right || top >= bottom)
+    return;
+
+  const Ink ink = this->ink();
+  const uint8_t* sheet = reinterpret_cast<const uint8_t*>(_memory.spriteSheet());
+  uint8_t columns[gfx::SCREEN_WIDTH];
+  for (coord_t x = left; x < right; ++x)
+    columns[x - left] = uint8_t(across(x) & 0x7f);
+
+  for (coord_t y = top; y < bottom; ++y)
   {
-    const coord_t cy = sy + coord_t((flipY ? dh - 1 - y : y) * yr);
-
-    for (coord_t x = 0; x < dw; ++x)
+    const uint8_t* source = sheet + (down(y) & 0x7f) * gfx::SPRITE_SHEET_PITCH;
+    uint8_t* row = t.pixels + (dy + y) * gfx::SCREEN_PITCH;
+    for (coord_t x = left; x < right; ++x)
     {
-      const coord_t cx = sx + coord_t((flipX ? dw - 1 - x : x) * xr);
-      color_t color = color_t(0);
-
-      if (cx >= 0 && cx < gfx::SPRITE_SHEET_WIDTH && cy >= 0 && cy < gfx::SPRITE_SHEET_HEIGHT)
-        color = _memory.spriteSheet(cx, cy)->get(cx);
-
-      if (!palette->transparent(color))
-        pset(dx + x, dy + y, color);
+      const uint8_t column = columns[x - left];
+      inkDot(row, ink, dx + x, dy + y, (source[column >> 1] >> ((column & 1) * 4)) & 0x0f);
     }
   }
 }
 
-// TODO: add support for strange characters like symbols
-coord_t Machine::print(const std::string& string, coord_t x, coord_t y, color_t color, coord_t* bottom, PrintState* state)
+void Machine::tline(coord_t x0, coord_t y0, coord_t x1, coord_t y1, uint32_t mx, uint32_t my, uint32_t mdx, uint32_t mdy, int bits, sprite_flags_t layer)
 {
-  
-  struct SpecialGlyph
-  {
-    std::vector<uint8_t> encoding;
-    size_t index;
-  };
-
-  static const std::array<SpecialGlyph, 12> SpecialGlyphs = { {
-    { { 0xe2, 0xac, 0x87, 0xef, 0xb8, 0x8f }, 3 }, // down arrow
-    { { 0xe2, 0xac, 0x86, 0xef, 0xb8, 0x8f }, 20}, // up arrow
-    { { 0xe2, 0xac, 0x85, 0xef, 0xb8, 0x8f }, 11}, // left arrow
-    { { 0xe2, 0x9e, 0xa1, 0xef, 0xb8, 0x8f }, 17}, // right arrow
-    { { 0xf0, 0x9f, 0x85, 0xbe, 0xef, 0xb8, 0x8f }, 14 }, // o button
-    { { 0xe2, 0x9d, 0x8e }, 23 }, // x button
-
-    // 0x8b left, 0x91 right, 0x94 up, 0x83 down, 0x83 o, 0x97 x
-    { { 0x8b }, 11 }, { { 0x91, }, 17 }, { { 0x94 }, 20 }, { { 0x83 }, 3 }, { { 0x8e }, 14 }, { { 0x97 }, 23 } 
-  } };
-
-  /* P8SCII control code arguments are one character, 0-9 then a-z for 10-35 */
-  auto argument = [&string](size_t at) -> int {
-    if (at >= string.length()) return 0;
-    const char a = string[at];
-    if (a >= '0' && a <= '9') return a - '0';
-    if (a >= 'a' && a <= 'z') return a - 'a' + 10;
-    if (a >= 'A' && a <= 'Z') return a - 'A' + 10;
-    return 0;
-  };
-
-  /* 0x5f58 sets default print attributes once bit 0 is on: 0x4 wide, 0x8 tall and 0x80 the custom font at 0x5600 */
+  const Target t = target();
+  const Ink ink = this->ink(false);
   const uint8_t* ram = _memory.base();
-  const uint8_t attributes = ram[0x5f58];
-  const bool defaults = attributes & 0x01;
+  const uint8_t* sheet = reinterpret_cast<const uint8_t*>(_memory.spriteSheet());
+  const auto mask = [](uint8_t tiles) { return (tiles ? tiles : 256) * 8 - 1; };
+  const int32_t maskX = mask(ram[0x5f38]), maskY = mask(ram[0x5f39]);
+  const coord_t offsetX = ram[0x5f3a], offsetY = ram[0x5f3b];
+  const coord_t width = _memory.mapWidth(), height = _memory.mapHeight();
+  const uint8_t* rows[2] = { _memory.spriteInTileMap(0, 0), _memory.legacyMap() ? _memory.spriteInTileMap(0, 32) - 32 * width : nullptr };
+  const bool everything = (ram[address::DRAW_FLAGS] & 0x08) != 0;
 
-  coord_t sx = x;
-  coord_t right = x;
-  int wide = defaults && (attributes & 0x04) ? 2 : 1;
-  int tall = defaults && (attributes & 0x08) ? 2 : 1;
-  bool custom = defaults && (attributes & 0x80);
-  auto fontHeight = [&]() -> coord_t { return custom ? ram[0x5602] : TEXT_LINE_HEIGHT; };
-  coord_t lineHeight = fontHeight() * tall;
-  size_t start = 0;
+  x0 -= t.cx; x1 -= t.cx;
+  y0 -= t.cy; y1 -= t.cy;
 
-  if (state && state->position > 0)
-  {
-    x = state->x; y = state->y; sx = state->sx; right = state->right;
-    wide = state->wide; tall = state->tall; lineHeight = state->lineHeight; color = state->color;
-    custom = state->custom;
-    start = state->position;
-  }
-  if (state)
-    state->wait = 0;
-
-  auto finish = [&]() {
-    if (bottom)
-      *bottom = y + lineHeight;
-    return right;
+  const auto plot = [&](coord_t x, coord_t y, uint32_t mapX, uint32_t mapY) {
+    const int32_t u = (int32_t(mapX) >> bits) & maskX, v = (int32_t(mapY) >> bits) & maskY;
+    const coord_t tx = (u >> 3) + offsetX, ty = (v >> 3) + offsetY;
+    if (tx >= width || ty >= height)
+      return;
+    const uint8_t tile = rows[rows[1] && ty >= 32][ty * width + tx];
+    if ((!tile && !everything) || (layer && !(layer & ram[address::SPRITE_FLAGS + tile])))
+      return;
+    const uint32_t sx = (tile & 0x0f) * 8 + (u & 7), sy = (tile >> 4) * 8 + (v & 7);
+    inkDot(t.pixels + y * gfx::SCREEN_PITCH, ink, x, y, (sheet[sy * gfx::SPRITE_SHEET_PITCH + (sx >> 1)] >> ((sx & 1) * 4)) & 0x0f);
   };
 
-  for (size_t i = start; i < string.length(); ++i)
-  {
-    auto c = string[i];
+  const bool steep = std::abs(y1 - y0) > std::abs(x1 - x0);
+  const coord_t from = steep ? y0 : x0;
+  const auto at = [&](coord_t along) { return uint32_t(std::abs(along - from)); };
 
-    if (c == '\n')
-    {
-      y += lineHeight;
-      lineHeight = fontHeight() * tall;
-      x = sx;
-      continue;
-    }
-
-    if ((uint8_t)c < 16)
-    {
-      switch (c)
-      {
-        case 0: return finish();                                /* end of string */
-        case 1: i += 2; break;                                  /* \* repeat, not drawn */
-        case 2: i += 1; break;                                  /* \# background colour */
-        case 3: x += argument(i + 1) - 16; i += 1; break;       /* \- x shift */
-        case 4: y += argument(i + 1) - 16; i += 1; break;       /* \| y shift */
-        case 5: x += argument(i + 1) - 16; y += argument(i + 2) - 16; i += 2; break;  /* \+ */
-        case 6:                                                 /* \^ special command */
-        {
-          const bool off = i + 1 < string.length() && string[i + 1] == '-';
-          if (off) ++i;
-          const char command = i + 1 < string.length() ? string[i + 1] : 0;
-          i += 1;
-
-          /* \^1 to \^9 wait 1, 2, 4 ... 256 frames before carrying on */
-          if (command >= '1' && command <= '9' && state)
-          {
-            *state = { i + 1, 1 << (command - '1'), x, y, sx, right, lineHeight, wide, tall, color, custom };
-            return finish();
-          }
-          if (command == 'c')
-          {
-            cls(static_cast<color_t>(argument(i + 1) & 0x0f));
-            x = sx;
-          }
-          if (command == 'w' || command == 'p') wide = off ? 1 : 2;
-          if (command == 't' || command == 'p') tall = off ? 1 : 2;
-          if (tall * fontHeight() > lineHeight) lineHeight = tall * fontHeight();
-          if (command && std::strchr("cdsxy", command)) i += 1;
-          else if (command == 'j') i += 2;
-          break;
-        }
-        case 7:                                                 /* \a audio, runs to a space */
-          while (i + 1 < string.length() && string[i + 1] != ' ') ++i;
-          break;
-        case 8: x -= gfx::GLYPH_WIDTH; break;                   /* \b backspace */
-        case 9: x = sx + ((x - sx) / 16 + 1) * 16; break;       /* \t tab */
-        case 11: i += 2; break;                                 /* \v decoration */
-        case 12: color = static_cast<color_t>(argument(i + 1) & 0x0f); i += 1; break;  /* \f colour */
-        case 13: x = sx; break;                                 /* \r carriage return */
-        case 14:                                                /* \14 custom font, \15 default font */
-        case 15:
-          custom = c == 14;
-          if (fontHeight() * tall > lineHeight) lineHeight = fontHeight() * tall;
-          break;
-        default: break;                                         /* unused codes */
-      }
-      continue;
-    }
-
-    if (custom)
-    {
-      /* each character is 8 bytes from 0x5600, one row per byte with the lowest bit on the left */
-      const uint8_t code = static_cast<uint8_t>(c);
-      const uint8_t* glyph = ram + 0x5600 + code * 8;
-      coord_t width = code < 128 ? ram[0x5600] : ram[0x5601];
-      coord_t raise = 0;
-      if ((ram[0x5605] & 0x01) && code >= 16)
-      {
-        const uint8_t adjust = (ram[0x5608 + (code - 16) / 2] >> ((code & 1) ? 4 : 0)) & 0x0f;
-        width += (adjust & 0x07) >= 4 ? (adjust & 0x07) - 8 : (adjust & 0x07);
-        if (adjust & 0x08) raise = 1;
-      }
-      const coord_t ox = static_cast<int8_t>(ram[0x5603]);
-      const coord_t oy = static_cast<int8_t>(ram[0x5604]) - raise;
-
-      for (coord_t ty = 0; ty < 8; ++ty)
-        for (coord_t tx = 0; tx < 8; ++tx)
-          if (glyph[ty] & (1 << tx))
-            for (int py = 0; py < tall; ++py)
-              for (int px = 0; px < wide; ++px)
-                pset(x + (ox + tx) * wide + px, y + (oy + ty) * tall + py, color);
-
-      x += width * wide;
-      if (x > right) right = x;
-      continue;
-    }
-
-    auto specialGlyph = static_cast<uint8_t>(c) < 0x80 ? SpecialGlyphs.end() : std::find_if(SpecialGlyphs.begin(), SpecialGlyphs.end(), [&string, &i](const SpecialGlyph& glyph) {
-      return string.size() >= i + glyph.encoding.size() && memcmp(&string[i], &glyph.encoding[0], glyph.encoding.size()) == 0; //TODO: memcmp is not best design ever
+  if (steep)
+    walk(y0, x0, y1, x1, t.y0, t.y1, true, [&](coord_t y, coord_t x) {
+      if (x >= t.x0 && x < t.x1)
+        plot(x, y, mx + mdx * at(y), my + mdy * at(y));
     });
-
-    const gfx::sequential_sprite_t* sprite = nullptr;
-    coord_t width = gfx::GLYPH_WIDTH;
-
-    if (specialGlyph != SpecialGlyphs.end())
-    {
-      sprite = _font.specialGlyph(specialGlyph->index);
-      width = 8;
-      i += specialGlyph->encoding.size() - 1;
-    }
-    else
-      sprite = _font.glyph(c);
-
-    if (sprite)
-    {
-      for (coord_t ty = 0; ty < gfx::GLYPH_HEIGHT; ++ty)
-        for (coord_t tx = 0; tx < width; ++tx)
-        {
-          color_t fcolor = sprite->get(tx, ty);
-          if (fcolor != 0)
-            for (int py = 0; py < tall; ++py)
-              for (int px = 0; px < wide; ++px)
-                pset(x + tx * wide + px, y + ty * tall + py, color);
-        }
-
-      x += width * wide;
-      if (x > right) right = x;
-    }
-  }
-  return finish();
+  else
+    walk(x0, y0, x1, y1, t.x0, t.x1, false, [&](coord_t x, coord_t y) {
+      if (y >= t.y0 && y < t.y1)
+        plot(x, y, mx + mdx * at(x), my + mdy * at(x));
+    });
 }
 
 void Machine::pal(color_t c0, color_t c1, palette_index_t index)
@@ -606,6 +598,20 @@ void Machine::pal(color_t c0, color_t c1, palette_index_t index)
   palette->set(c0, c1);
 }
 
+
+/* the part of a w by h block at x, y that the camera and clip leave on screen, as offsets into the block */
+bool Machine::visible(coord_t& x, coord_t& y, coord_t w, coord_t h, coord_t& x0, coord_t& y0, coord_t& x1, coord_t& y1)
+{
+  const Target t = target();
+  x -= t.cx;
+  y -= t.cy;
+
+  x0 = std::max<coord_t>(0, t.x0 - x);
+  y0 = std::max<coord_t>(0, t.y0 - y);
+  x1 = std::min<coord_t>(w, t.x1 - x);
+  y1 = std::min<coord_t>(h, t.y1 - y);
+  return x0 < x1 && y0 < y1;
+}
 
 void Machine::map(coord_t cx, coord_t cy, coord_t x, coord_t y, amount_t cw, amount_t ch, sprite_flags_t layer)
 {
@@ -616,6 +622,9 @@ void Machine::map(coord_t cx, coord_t cy, coord_t x, coord_t y, amount_t cw, amo
 
   const amount_t tx0 = px0 / gfx::SPRITE_WIDTH, tx1 = (px1 + gfx::SPRITE_WIDTH - 1) / gfx::SPRITE_WIDTH;
   const amount_t ty0 = py0 / gfx::SPRITE_HEIGHT, ty1 = (py1 + gfx::SPRITE_HEIGHT - 1) / gfx::SPRITE_HEIGHT;
+
+  const Target t = target();
+  const Ink ink = this->ink();
 
   for (amount_t ty = ty0; ty < ty1; ++ty)
   {
@@ -630,7 +639,8 @@ void Machine::map(coord_t cx, coord_t cy, coord_t x, coord_t y, amount_t cw, amo
       /* TODO: experimentally the behavior is layer & flags != 0 instead that layer & flags == layer */
       if ((index != 0 || (_memory.base()[address::DRAW_FLAGS] & 0x08)) &&
           (!layer || (layer & *_memory.spriteFlagsFor(index)) != 0))
-        spr(index, x + tx * gfx::SPRITE_WIDTH, y + ty * gfx::SPRITE_HEIGHT);
+        sprite(t, ink, reinterpret_cast<const uint8_t*>(_memory.spriteAt(index)), sx + tx * gfx::SPRITE_WIDTH, sy + ty * gfx::SPRITE_HEIGHT,
+          gfx::SPRITE_WIDTH, gfx::SPRITE_HEIGHT, false, false);
     }
   }
 }
@@ -665,14 +675,11 @@ bool Machine::saveState(std::string& out)
   if (!_code.saveState(lua))
     return false;
 
-  std::ostringstream rnd;
-  rnd << _state.rnd;
-
   out.clear();
   out.append(reinterpret_cast<const char*>(&STATE_MAGIC), sizeof(STATE_MAGIC));
   putChunk(out, std::string(reinterpret_cast<const char*>(_memory.base()), Memory::MEMORY_SIZE));
   putChunk(out, std::string(reinterpret_cast<const char*>(_memory.backup()), address::CART_DATA_LENGTH));
-  putChunk(out, rnd.str());
+  putChunk(out, std::string());
   putChunk(out, std::string(reinterpret_cast<const char*>(&_state.lastLineEnd), sizeof(_state.lastLineEnd)));
   putChunk(out, lua::cartParam);
   putChunk(out, lua::cartBreadcrumb);
@@ -683,6 +690,7 @@ bool Machine::saveState(std::string& out)
 #endif
   putChunk(out, sound);
   putChunk(out, lua);
+  putChunk(out, std::string(reinterpret_cast<const char*>(&lua::tlineBits), sizeof(lua::tlineBits)));
   return true;
 }
 
@@ -712,11 +720,15 @@ bool Machine::loadState(const uint8_t* data, size_t size)
 
   std::memcpy(_memory.base(), memory.data(), memory.size());
   std::memcpy(_memory.backupData(), backup.data(), backup.size());
-  std::istringstream rndIn(rnd);
-  rndIn >> _state.rnd;
+  if (_memory.randomIsStuck())
+    _memory.seed(0);
   std::memcpy(&_state.lastLineEnd, lineEnd.data(), lineEnd.size());
   lua::cartParam = param;
   lua::cartBreadcrumb = breadcrumb;
+
+  std::string bits;
+  if (getChunk(at, end, bits) && bits.size() == sizeof(lua::tlineBits))
+    std::memcpy(&lua::tlineBits, bits.data(), bits.size());
 
 #if SOUND_ENABLED
   if (!sound.empty())

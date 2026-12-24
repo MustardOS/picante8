@@ -326,6 +326,31 @@ static const lua_Number kHeaderNumber = (lua_Number)-1.234567890;
 ** ============================================================================
 */
 
+static void
+push_reference(lua_State *L, int reference) {
+  luaL_checkstack(L, 1, NULL);
+  lua_pushfixed(L, (int)(((unsigned int)reference << 16) | ((unsigned int)reference >> 16)));
+}
+
+static int
+to_reference(lua_State *L, int index) {
+  const unsigned int bits = (unsigned int)lua_tofixed(L, index);
+  return (int)((bits << 16) | (bits >> 16));
+}
+
+static void
+set_reference(lua_State *L, int table, int reference) {              /* ... obj */
+  push_reference(L, reference);
+  lua_insert(L, -2);
+  lua_rawset(L, table);
+}
+
+static void
+get_reference(lua_State *L, int table, int reference) {
+  push_reference(L, reference);
+  lua_rawget(L, table);
+}
+
 /* Pushes an object into the reference table when unpersisting. This creates an
  * entry pointing from the id the object is referenced by to the object. */
 static int
@@ -333,7 +358,7 @@ registerobject(Info *info) {                          /* perms reftbl ... obj */
   const int reference = ++(info->refcount);
   eris_checkstack(info->L, 1);
   lua_pushvalue(info->L, -1);                     /* perms reftbl ... obj obj */
-  lua_rawseti(info->L, REFTIDX, reference);           /* perms reftbl ... obj */
+  set_reference(info->L, REFTIDX, reference);           /* perms reftbl ... obj */
   return reference;
 }
 
@@ -1148,7 +1173,7 @@ u_special(Info *info, int type, Callback literal) {                    /* ... */
 
     /* Update the reftable entry. */
     lua_pushvalue(info->L, -1);                                /* ... obj obj */
-    lua_rawseti(info->L, 2, reference);                            /* ... obj */
+    set_reference(info->L, 2, reference);                            /* ... obj */
   }
   else {
     literal(info);                                                 /* ... obj */
@@ -1334,7 +1359,8 @@ u_proto(Info *info) {                                            /* ... proto */
   n = READ_VALUE(int);
   eris_reallocvector(info->L, p->p, 0, n, Proto*);
   /* Null all entries to avoid confusing the GC. */
-  memset(p->p, 0, n * sizeof(Proto*));
+  if (n > 0)
+    memset(p->p, 0, n * sizeof(Proto*));
   p->sizep = n;
   pushpath(info, ".protos");
   for (i = 0, n = p->sizep; i < n; ++i) {
@@ -1564,7 +1590,7 @@ u_closure(Info *info) {                                                /* ... */
 
     /* Create the entry in the reftable. */
     lua_pushvalue(info->L, -1);                   /* perms reftbl ... ccl ccl */
-    lua_rawseti(info->L, REFTIDX, reference);         /* perms reftbl ... ccl */
+    set_reference(info->L, REFTIDX, reference);         /* perms reftbl ... ccl */
 
     /* Unpersist actual upvalues. */
     pushpath(info, ".upvalues");
@@ -2187,7 +2213,7 @@ persist_keyed(Info *info, int type) {          /* perms reftbl ... obj refkey */
   /* If the object has already been written, write a reference to it. */
   lua_rawget(info->L, REFTIDX);           /* perms reftbl ... obj refkey ref? */
   if (!lua_isnil(info->L, -1)) {           /* perms reftbl ... obj refkey ref */
-    const int reference = lua_tointeger(info->L, -1);
+    const int reference = to_reference(info->L, -1);
     WRITE_VALUE(reference + ERIS_REFERENCE_OFFSET, int);
     lua_pop(info->L, 2);                              /* perms reftbl ... obj */
     return;
@@ -2199,7 +2225,7 @@ persist_keyed(Info *info, int type) {          /* perms reftbl ... obj refkey */
 
   /* Put the value in the reference table. This creates an entry pointing from
    * the object (or its key) to the id the object is referenced by. */
-  lua_pushinteger(info->L, ++(info->refcount));
+  push_reference(info->L, ++(info->refcount));
                                     /* perms reftbl ... obj refkey refkey ref */
   lua_rawset(info->L, REFTIDX);                /* perms reftbl ... obj refkey */
 
@@ -2275,7 +2301,7 @@ u_permanent(Info *info) {                                 /* perms reftbl ... */
   }                                                   /* perms reftbl ... obj */
   /* Create the entry in the reftable. */
   lua_pushvalue(info->L, -1);                     /* perms reftbl ... obj obj */
-  lua_rawseti(info->L, REFTIDX, reference);           /* perms reftbl ... obj */
+  set_reference(info->L, REFTIDX, reference);           /* perms reftbl ... obj */
 }
 
 static void
@@ -2291,7 +2317,7 @@ unpersist(Info *info) {                                   /* perms reftbl ... */
     const int typeOrReference = READ_VALUE(int);
     if (typeOrReference > ERIS_REFERENCE_OFFSET) {
       const int reference = typeOrReference - ERIS_REFERENCE_OFFSET;
-      lua_rawgeti(info->L, REFTIDX, reference);   /* perms reftbl ud ... obj? */
+      get_reference(info->L, REFTIDX, reference);   /* perms reftbl ud ... obj? */
       if (lua_isnil(info->L, -1)) {                 /* perms reftbl ud ... :( */
         eris_error(info, ERIS_ERR_REF, reference);
       }                                            /* perms reftbl ud ... obj */
@@ -2379,7 +2405,8 @@ writer(lua_State *L, const void *p, size_t sz, void *ud) {
       eris_checkstack(L, 1);
       newbuff = (char*)lua_newuserdata(L, newcapacity * sizeof(char));
                                          /* perms reftbl buff path? ... nbuff */
-      memcpy(newbuff, eris_buffer(buff), eris_bufflen(buff));
+      if (eris_bufflen(buff) > 0)
+        memcpy(newbuff, eris_buffer(buff), eris_bufflen(buff));
       lua_replace(L, BUFFIDX);                /* perms reftbl nbuff path? ... */
       eris_buffer(buff) = newbuff;
       eris_sizebuffer(buff) = newcapacity;

@@ -192,6 +192,7 @@ namespace retro8
       std::array<Channel, CHANNEL_COUNT> musicChannels;
 
       music_index_t pattern = -1;
+      int32_t patterns = 0;
       int64_t patternPlayed = 0;
       int64_t patternLength = 0;
       uint8_t musicMask = 0;
@@ -205,8 +206,13 @@ namespace retro8
       std::array<float, LOWPASS_TAPS> lowpassHistory = {};
       size_t lowpassAt = 0;
 
+      uint32_t settled = 0;
+      size_t silence = 0;
+
+      static constexpr size_t BLOCK = 128;
+
       void initLowpass();
-      float lowpass(float sample);
+      void lowpass(float* samples, size_t count);
 
 #ifdef USE_SLOCK_WRAPPER
       slock_wrap mutex;
@@ -224,12 +230,13 @@ namespace retro8
 
       uint8_t control(int32_t offset) const;
       int32_t noteSamples(const Sound* sound, channel_index_t channel) const;
-      float renderVoice(Voice& voice, channel_index_t channel, int32_t keyShift, float pitchScale, float volumeScale, Voice* instrument, Channel* ghosts);
+      size_t renderNote(Voice& voice, channel_index_t channel, int32_t keyShift, const float* pitchScale, const float* volumeScale, Voice* instrument, Channel* ghosts, float* out, size_t count);
+      void renderVoice(Voice& voice, channel_index_t channel, int32_t keyShift, const float* pitchScale, const float* volumeScale, Voice* instrument, float* out, size_t count);
       static int32_t ghostSamples();
       static void ghostChannel(Channel& c);
-      float renderChannel(Channel& channel, channel_index_t index);
-      float oscillator(Voice& voice, Waveform waveform, float frequency, const Sound* sound);
-      float noise(Voice& voice, float frequency, const Sound* sound);
+      bool renderChannel(Channel& channel, channel_index_t index, uint32_t bit, float* out, size_t count, size_t& active);
+      void oscillator(Voice& voice, Waveform waveform, const float* frequency, bool steady, const Sound* sound, const double* phase, float* out, size_t count);
+      void noise(Voice& voice, const float* frequency, bool steady, const Sound* sound, const double* phase, float* out, size_t count);
       static int32_t crossfadeSamples();
 
       const Voice* audible(channel_index_t channel) const;
@@ -252,7 +259,8 @@ namespace retro8
       int channelSound(int channel) const;
       int channelNote(int channel) const;
       int musicPattern() const { return pattern; }
-      int musicTicks() const { return pattern >= 0 ? int(patternPlayed / SAMPLES_PER_TICK) : 0; }
+      int musicTicks() const { return pattern >= 0 ? int(patternPlayed / SAMPLES_PER_TICK) : -1; }
+      int musicPatterns() const { return pattern >= 0 ? patterns : -1; }
 
       bool isMusicEnabled() const { return _musicEnabled; }
       bool isSoundEnabled() const { return _soundEnabled; }

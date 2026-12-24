@@ -25,8 +25,10 @@ namespace retro8
     /* copies the first 0x4300 bytes of another cart into rom */
     bool cartRom(const std::string& name, uint8_t* rom);
 
-    /* replaces the machine with a fresh one running the cart that load() asked for, returns false and keeps the old one when
-     * the cart cannot be read */
+    bool startCart(Machine*& m, const std::string& path, const uint8_t* data, size_t size);
+
+    bool resetCart(Machine*& m);
+
     bool switchCart(Machine*& m);
   }
 }
