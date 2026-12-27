@@ -210,13 +210,14 @@ bool Stegano::load10(const PngData& data, Machine& m)
   auto* d = data.data;
   size_t o = RAW_DATA_LENGTH + MAGIC_LENGTH;
 
-  /* read uint6_t msb compressed length*/
-  size_t compressedLength = assembleByte(d[o]) << 8 | assembleByte(d[o + 1]);
+  /* read uint16_t msb length of the code once decompressed */
+  const size_t decompressedLength = assembleByte(d[o]) << 8 | assembleByte(d[o + 1]);
   o += 2;
   /* skip 2 null*/
   o += 2;
 
-  compressedLength = std::min(data.length - o, compressedLength);
+  /* the compressed length is not stored, so only the end of the cart bounds it */
+  const size_t available = std::min<size_t>(data.length, 0x8000) - o;
 
   const std::string lookup = "\n 0123456789abcdefghijklmnopqrstuvwxyz!#%(){}[]<>+=/*:;.,~_";
   std::string code;
@@ -224,17 +225,17 @@ bool Stegano::load10(const PngData& data, Machine& m)
   assert(0x3b == lookup.length());
   //TODO: optimize concatenation on string by reserving space
 
-  for (size_t i = 0; i < compressedLength; ++i)
+  for (size_t i = 0; i < available && code.length() < decompressedLength; ++i)
   {
     uint8_t v = assembleByte(d[o + i]);
 
     /* copy next */
-    if (v != 0x00 && v > 0x3b && i + 1 >= compressedLength)
+    if (v != 0x00 && v > 0x3b && i + 1 >= available)
       return false;
 
     if (v == 0x00)
     {
-      if (i + 1 >= compressedLength)
+      if (i + 1 >= available)
         break;
       uint8_t vn = assembleByte(d[o + i + 1]);
       code += vn;
@@ -262,6 +263,9 @@ bool Stegano::load10(const PngData& data, Machine& m)
       ++i;
     }
   }
+
+  /* some carts store a length that also counts a zero after the code */
+  code.resize(std::min(code.length(), code.find('\0')));
 
 #if DEBUGGER
   std::ofstream output(fileName);
