@@ -83,7 +83,8 @@ void Machine::color(color_t color)
 
 void Machine::cls(color_t color)
 {
-  memset(_memory.screenData(), (color & 0x0f) * 0x11, gfx::BYTES_PER_SCREEN);
+  const auto ink = color_t(color & 0x0f);
+  std::fill_n(_memory.screenData(), gfx::BYTES_PER_SCREEN, gfx::color_byte_t(ink, ink));
 
   _memory.clipRect()->reset();
   *_memory.cursor() = { 0, 0 };
@@ -649,21 +650,33 @@ namespace
 {
   constexpr uint32_t STATE_MAGIC = 0x31533850; /* "P8S1" */
 
-  void putChunk(std::string& out, const std::string& chunk)
+  void putChunk(std::string& out, const void* data, size_t size)
   {
-    const uint32_t length = uint32_t(chunk.size());
+    const uint32_t length = uint32_t(size);
     out.append(reinterpret_cast<const char*>(&length), sizeof(length));
-    out.append(chunk);
+    out.append(static_cast<const char*>(data), size);
   }
 
-  bool getChunk(const uint8_t*& at, const uint8_t* end, std::string& chunk)
+  void putChunk(std::string& out, const std::string& chunk)
+  {
+    putChunk(out, chunk.data(), chunk.size());
+  }
+
+  // Chunks borrow the caller's state buffer for the duration of loadState.
+  struct Chunk
+  {
+    const char* data;
+    size_t size;
+  };
+
+  bool getChunk(const uint8_t*& at, const uint8_t* end, Chunk& chunk)
   {
     uint32_t length = 0;
     if (size_t(end - at) < sizeof(length)) return false;
     std::memcpy(&length, at, sizeof(length));
     at += sizeof(length);
     if (size_t(end - at) < length) return false;
-    chunk.assign(reinterpret_cast<const char*>(at), length);
+    chunk = {reinterpret_cast<const char*>(at), length};
     at += length;
     return true;
   }
@@ -675,27 +688,31 @@ bool Machine::saveState(std::string& out)
   if (!_code.saveState(lua))
     return false;
 
-  out.clear();
-  out.append(reinterpret_cast<const char*>(&STATE_MAGIC), sizeof(STATE_MAGIC));
-  putChunk(out, std::string(reinterpret_cast<const char*>(_memory.base()), Memory::MEMORY_SIZE));
-  putChunk(out, std::string(reinterpret_cast<const char*>(_memory.backup()), address::CART_DATA_LENGTH));
-  putChunk(out, std::string());
-  putChunk(out, std::string(reinterpret_cast<const char*>(&_state.lastLineEnd), sizeof(_state.lastLineEnd)));
-  putChunk(out, lua::cartParam);
-  putChunk(out, lua::cartBreadcrumb);
-
   std::string sound;
 #if SOUND_ENABLED
   _sound.saveState(sound);
 #endif
+  // One magic word and nine length-prefixed chunks, including the legacy RNG slot.
+  out.clear();
+  out.reserve(10 * sizeof(uint32_t) + Memory::MEMORY_SIZE + address::CART_DATA_LENGTH +
+              sizeof(_state.lastLineEnd) + lua::cartParam.size() + lua::cartBreadcrumb.size() +
+              sound.size() + lua.size() + sizeof(lua::tlineBits));
+  out.append(reinterpret_cast<const char*>(&STATE_MAGIC), sizeof(STATE_MAGIC));
+  putChunk(out, _memory.base(), Memory::MEMORY_SIZE);
+  putChunk(out, _memory.backup(), address::CART_DATA_LENGTH);
+  putChunk(out, "", 0);
+  putChunk(out, &_state.lastLineEnd, sizeof(_state.lastLineEnd));
+  putChunk(out, lua::cartParam);
+  putChunk(out, lua::cartBreadcrumb);
   putChunk(out, sound);
   putChunk(out, lua);
-  putChunk(out, std::string(reinterpret_cast<const char*>(&lua::tlineBits), sizeof(lua::tlineBits)));
+  putChunk(out, &lua::tlineBits, sizeof(lua::tlineBits));
   return true;
 }
 
 bool Machine::loadState(const uint8_t* data, size_t size)
 {
+  if (!data) return false;
   const uint8_t* at = data;
   const uint8_t* end = data + size;
 
@@ -705,34 +722,34 @@ bool Machine::loadState(const uint8_t* data, size_t size)
   at += sizeof(magic);
   if (magic != STATE_MAGIC) return false;
 
-  std::string memory, backup, rnd, lineEnd, param, breadcrumb, sound, lua;
+  Chunk memory, backup, rnd, lineEnd, param, breadcrumb, sound, lua;
   if (!getChunk(at, end, memory) || !getChunk(at, end, backup) || !getChunk(at, end, rnd) || !getChunk(at, end, lineEnd) ||
       !getChunk(at, end, param) || !getChunk(at, end, breadcrumb) || !getChunk(at, end, sound) || !getChunk(at, end, lua))
     return false;
 
-  if (memory.size() != size_t(Memory::MEMORY_SIZE) || backup.size() != size_t(address::CART_DATA_LENGTH) ||
-      lineEnd.size() != sizeof(_state.lastLineEnd))
+  if (memory.size != size_t(Memory::MEMORY_SIZE) || backup.size != size_t(address::CART_DATA_LENGTH) ||
+      lineEnd.size != sizeof(_state.lastLineEnd))
     return false;
 
   /* the Lua state goes first, as it is the part that can be refused */
-  if (!_code.loadState(lua))
+  if (!_code.loadState(std::string(lua.data, lua.size)))
     return false;
 
-  std::memcpy(_memory.base(), memory.data(), memory.size());
-  std::memcpy(_memory.backupData(), backup.data(), backup.size());
+  std::memcpy(_memory.base(), memory.data, memory.size);
+  std::memcpy(_memory.backupData(), backup.data, backup.size);
   if (_memory.randomIsStuck())
     _memory.seed(0);
-  std::memcpy(&_state.lastLineEnd, lineEnd.data(), lineEnd.size());
-  lua::cartParam = param;
-  lua::cartBreadcrumb = breadcrumb;
+  std::memcpy(&_state.lastLineEnd, lineEnd.data, lineEnd.size);
+  lua::cartParam.assign(param.data, param.size);
+  lua::cartBreadcrumb.assign(breadcrumb.data, breadcrumb.size);
 
-  std::string bits;
-  if (getChunk(at, end, bits) && bits.size() == sizeof(lua::tlineBits))
-    std::memcpy(&lua::tlineBits, bits.data(), bits.size());
+  Chunk bits;
+  if (getChunk(at, end, bits) && bits.size == sizeof(lua::tlineBits))
+    std::memcpy(&lua::tlineBits, bits.data, bits.size);
 
 #if SOUND_ENABLED
-  if (!sound.empty())
-    _sound.loadState(sound);
+  if (sound.size)
+    _sound.loadState(sound.data, sound.size);
 #endif
   return true;
 }

@@ -15,6 +15,7 @@ INC="-I$ROOT/src -I$ROOT/src/io -I$ROOT/src/lua -I$ROOT/src/vm -I$ROOT/src/libre
 mkdir -p "$OUT/obj"
 rm -f "$OUT"/obj/*.o
 for C in "$ROOT"/src/lua/*.c; do
+	case "${C##*/}" in loslib.c|ldblib.c) continue ;; esac
 	gcc $FLAGS -c "$C" -I"$ROOT/src/lua" -o "$OUT/obj/$(basename "$C").o" &
 done
 for C in "$ROOT"/src/io/*.cpp "$ROOT"/src/vm/*.cpp "$ROOT"/src/libretro/slock_wrapper.cpp "$ROOT/tools/harness.cpp"; do

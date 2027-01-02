@@ -89,8 +89,7 @@ private:
 public:
   PXADecoder(const uint8_t* data, size_t length, size_t expected) : data(data), length(length), b(0), o(0), expected(expected), failed(false)
   {
-    /* initalize mapping, each value to itself */
-    //TODO
+    /* Initialize the move-to-front table. */
     for (size_t i = 0; i < m.size(); ++i)
       m[i] = i;
   }
@@ -98,6 +97,7 @@ public:
   std::string process()
   {
     std::string code;
+    code.reserve(expected);
     while (code.size() < expected && !failed)
     {
       bool h = readBit();
@@ -105,12 +105,12 @@ public:
       /* read index to move to front, and output value */
       if (h == 1)
       {
-        int unary = 0;
-        while (readBit())
+        unsigned unary = 0;
+        while (readBit() && unary < 5)
           ++unary;
-
-        uint8_t unaryMask = ((1 << unary) - 1);
-        uint8_t index = readBits(4 + unary) + (unaryMask << 4);
+        if (failed || unary > 4) { failed = true; break; }
+        const unsigned index = readBits(4 + unary) + (((1u << unary) - 1u) << 4);
+        if (failed || index >= m.size()) { failed = true; break; }
 
         code += m[index];
         moveToFront(index);
@@ -136,6 +136,7 @@ public:
           uint8_t v = readBits(8);
           while (v && !failed)
           {
+            if (code.size() == expected) { failed = true; break; }
             code += v;
             v = readBits(8);
           }
@@ -151,7 +152,7 @@ public:
           } while (part == 0b111 && !failed);
 
           /* a damaged image refers back before the start of the code */
-          if (offset > code.size())
+          if (failed || size_t(offset) > code.size() || size_t(length) > expected - code.size())
           {
             failed = true;
             break;
@@ -186,7 +187,7 @@ bool Stegano::load20(const PngData& data, Machine& m)
     return false;
   compressedLength -= HEADER_20_LENGTH; /* subtract header length */
 
-  compressedLength = std::min(data.length - o, compressedLength);
+  if (compressedLength > data.length - o) return false;
 
   std::vector<uint8_t> assembled(compressedLength);
   std::generate(assembled.begin(), assembled.end(), [this, &d, &o] () { return assembleByte(d[o++]); });
@@ -222,7 +223,7 @@ bool Stegano::load10(const PngData& data, Machine& m)
   std::string code;
 
   assert(0x3b == lookup.length());
-  //TODO: optimize concatenation on string by reserving space
+  code.reserve(compressedLength);
 
   for (size_t i = 0; i < compressedLength; ++i)
   {
@@ -250,9 +251,9 @@ bool Stegano::load10(const PngData& data, Machine& m)
       uint8_t vn = assembleByte(d[o + i + 1]);
 
       auto offset = ((v - 0x3c) << 4) + (vn & 0xf);
-      auto length = (vn >> 4) + 2;
+      const size_t length = (vn >> 4) + 2;
 
-      if ((size_t)offset > code.length())
+      if (!offset || size_t(offset) > code.length())
         return false;
 
       const size_t start = code.length() - offset;
@@ -289,7 +290,7 @@ bool Stegano::loadPlain(const PngData& data, Machine& m)
 
 bool Stegano::loadRom(const PngData& data, Machine& m)
 {
-  if (data.length != IMAGE_WIDTH * IMAGE_HEIGHT)
+  if (!data.data || data.length != IMAGE_WIDTH * IMAGE_HEIGHT)
     return false;
 
   for (size_t i = 0; i < address::CART_DATA_LENGTH; ++i)
@@ -313,7 +314,7 @@ bool Stegano::load(const PngData& data, Machine& m)
 
   static_assert(RAW_DATA_LENGTH == SPRITE_SHEET_SIZE + TILE_MAP_SIZE + SPRITE_FLAGS_SIZE + MUSIC_SIZE + SOUND_SIZE, "Must be equal");
 #endif
-  if (data.length != IMAGE_WIDTH * IMAGE_HEIGHT)
+  if (!data.data || data.length != IMAGE_WIDTH * IMAGE_HEIGHT)
     return false;
 
   auto* d = data.data;

@@ -21,8 +21,10 @@ extern "C" {
 #include <cstdio>
 #include <algorithm>
 
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4244)
+#endif
 
 using namespace lua;
 using namespace retro8;
@@ -1229,6 +1231,11 @@ namespace platform
 
     if (path.empty())
     {
+      // Keep the optional name and environment, but accept only Lua source from carts.
+      if (lua_gettop(L) < 3)
+        lua_settop(L, 3);
+      lua_pushliteral(L, "t");
+      lua_replace(L, 3);
       lua_getfield(L, LUA_REGISTRYINDEX, "picante8.lua_load");
       if (!lua_isfunction(L, -1))
       {
@@ -1373,7 +1380,9 @@ namespace platform
   }
 }
 
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif
 
 void lua::registerFunctions(lua_State* L)
 {
@@ -1651,7 +1660,7 @@ bool Code::initFromSource(const std::string& code)
 
   buildPermanents();
 
-  if (luaL_loadbuffer(L, code.c_str(), code.size(), "=cart") != LUA_OK)
+  if (luaL_loadbufferx(L, code.c_str(), code.size(), "=cart", "t") != LUA_OK)
   {
     printError("load");
     return false;

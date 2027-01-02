@@ -45,10 +45,10 @@ struct bit_mask
     return bit_mask<T>(value & other.value);
   }
 
-  bit_mask<T>() : value(0) { }
+  bit_mask() : value(0) { }
 
 private:
-  bit_mask<T>(utype value) : value(value) { }
+  bit_mask(utype value) : value(value) { }
 };
 
 struct Platform

@@ -15,7 +15,6 @@
 #include <cstring>
 #include <string>
 #include <cstdarg>
-#include <cstring>
 #include <cstdlib>
 #include <cmath>
 #include <algorithm>
@@ -23,6 +22,43 @@
 #define LIBRETRO_LOG(x, ...) env.logger(retro_log_level::RETRO_LOG_INFO, x # __VA_ARGS__)
 
 namespace r8 = retro8;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+
+// Each byte holds two pixels, low nibble first. Look up 16 pixels at once.
+static inline uint8x16_t pixelIndices(const uint8_t* src) {
+  const uint8x8_t packed = vld1_u8(src);
+  const auto split = vzip_u8(vand_u8(packed, vdup_n_u8(15)), vshr_n_u8(packed, 4));
+  return vcombine_u8(split.val[0], split.val[1]);
+}
+
+template <size_t bytes>
+static void expandPixels(const uint8_t* src, const uint32_t* colours, uint32_t* dst) {
+  static_assert(bytes % 8 == 0, "Expected whole groups of 16 pixels");
+  const auto table = vld4q_u8(reinterpret_cast<const uint8_t*>(colours));
+  for (size_t i = 0; i < bytes; i += 8) {
+    const auto indices = pixelIndices(src + i);
+    uint8x16x4_t pixels;
+    for (int c = 0; c < 4; ++c)
+      pixels.val[c] = vqtbl1q_u8(table.val[c], indices);
+    vst4q_u8(reinterpret_cast<uint8_t*>(dst + 2 * i), pixels);
+  }
+}
+
+template <size_t bytes>
+static void expandPixels(const uint8_t* src, const uint16_t* colours, uint16_t* dst) {
+  static_assert(bytes % 8 == 0, "Expected whole groups of 16 pixels");
+  const auto table = vld2q_u8(reinterpret_cast<const uint8_t*>(colours));
+  for (size_t i = 0; i < bytes; i += 8) {
+    const auto indices = pixelIndices(src + i);
+    uint8x16x2_t pixels;
+    for (int c = 0; c < 2; ++c)
+      pixels.val[c] = vqtbl1q_u8(table.val[c], indices);
+    vst2q_u8(reinterpret_cast<uint8_t*>(dst + 2 * i), pixels);
+  }
+}
+#endif
 
 constexpr int SAMPLE_RATE = 44100;
 constexpr int SAMPLES_PER_FRAME = SAMPLE_RATE / 60;
@@ -62,49 +98,93 @@ public:
 
   void forget() { drawn = false; }
 
+  static void expandLine(const uint8_t* bytes, const pixel_t* colours, pixel_t* pixels) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    expandPixels<64>(bytes, colours, pixels);
+#else
+    for (int i = 0; i < 64; ++i) {
+      pixels[2 * i] = colours[bytes[i] & 15];
+      pixels[2 * i + 1] = colours[bytes[i] >> 4];
+    }
+#endif
+  }
+
   /* 0x5f2c: 1 to 3 stretch the left or top half, 5 to 7 mirror it, 129 to 131 flip, 133 to 135 rotate by 90, 180 and 270 */
   void draw(r8::Memory& memory) {
     auto pointer = buffer;
     const auto* data = memory.displayData();
 
     if (mode == 0 && memory.base()[0x5f5f] == 0) {
-      pixel_t colours[16], pairs[256][2];
+      pixel_t colours[16];
       lineColours(memory, 0, colours);
+      const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+      expandPixels<r8::gfx::BYTES_PER_SCREEN>(bytes, colours, pointer);
+#else
+      pixel_t pairs[256][2];
       for (int pair = 0; pair < 256; ++pair) {
         pairs[pair][0] = colours[pair & 0x0f];
         pairs[pair][1] = colours[pair >> 4];
       }
-      const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
       for (size_t i = 0; i < r8::gfx::BYTES_PER_SCREEN; ++i)
         std::memcpy(pointer + i * 2, pairs[bytes[i]], sizeof(pairs[0]));
+#endif
       return;
     }
 
-    pixel_t colours[128][16];
-    for (int y = 0; y < 128; ++y)
-      lineColours(memory, y, colours[y]);
-
-    for (int y = 0; y < 128; ++y) {
-      for (int x = 0; x < 128; ++x) {
-        int sx = x, sy = y;
-        switch (mode) {
-        case 1: sx = x / 2; break;
-        case 2: sy = y / 2; break;
-        case 3: sx = x / 2; sy = y / 2; break;
-        case 5: sx = x < 64 ? x : 127 - x; break;
-        case 6: sy = y < 64 ? y : 127 - y; break;
-        case 7: sx = x < 64 ? x : 127 - x; sy = y < 64 ? y : 127 - y; break;
-        case 129: sx = 127 - x; break;
-        case 130: sy = 127 - y; break;
-        case 131: sx = 127 - x; sy = 127 - y; break;
-        case 133: sx = y; sy = 127 - x; break;
-        case 134: sx = 127 - x; sy = 127 - y; break;
-        case 135: sx = 127 - y; sy = x; break;
-        default: break;
-        }
-        const r8::gfx::color_byte_t* pixels = data + sy * 64 + sx / 2;
-        *pointer++ = colours[sy][(sx & 1) ? pixels->high() : pixels->low()];
+    // Scanline palettes change colours but leave packed pixels in display order.
+    if (mode == 0) {
+      const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+      for (int y = 0; y < 128; ++y) {
+        pixel_t line[16];
+        lineColours(memory, y, line);
+        expandLine(bytes, line, pointer);
+        bytes += 64;
+        pointer += 128;
       }
+      return;
+    }
+
+    // Decode each source row once, with its own palette, before transforming it.
+    const bool stretchY = mode == 2 || mode == 3;
+    const bool mirrorY = mode == 6 || mode == 7;
+    const bool flipY = mode == 130 || mode == 131 || mode == 134;
+    const bool raster = memory.base()[0x5f5f] != 0;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+    pixel_t colours[16], row[128];
+    for (int y = 0; y < (stretchY || mirrorY ? 64 : 128); ++y, bytes += 64) {
+      if (y == 0 || raster)
+        lineColours(memory, y, colours);
+      const int destY = stretchY ? 2 * y : flipY ? 127 - y : y;
+      pixel_t* dst = buffer + destY * 128;
+      pixel_t* pixels = (mode == 2 || mode == 6 || mode == 130) ? dst : row;
+      expandLine(bytes, colours, pixels);
+      switch (mode) {
+      case 1: case 3:
+        for (int x = 0; x < 64; ++x)
+          dst[2 * x] = dst[2 * x + 1] = row[x];
+        break;
+      case 5: case 7:
+        std::copy_n(row, 64, dst);
+        std::reverse_copy(row, row + 64, dst + 64);
+        break;
+      case 129: case 131: case 134:
+        std::reverse_copy(row, row + 128, dst);
+        break;
+      case 133:
+        for (int x = 0; x < 128; ++x)
+          buffer[x * 128 + 127 - y] = row[x];
+        break;
+      case 135:
+        for (int x = 0; x < 128; ++x)
+          buffer[(127 - x) * 128 + y] = row[x];
+        break;
+      default:
+        if (pixels != dst) std::copy_n(pixels, 128, dst);
+        break;
+      }
+      if (stretchY || mirrorY)
+        std::copy_n(dst, 128, buffer + (stretchY ? destY + 1 : 127 - y) * 128);
     }
   }
 
@@ -201,7 +281,15 @@ struct RetroArchEnv
   retro_environment_t retro_cb;
 
   uint32_t frameCounter;
-  uint16_t buttonState;
+  bool bitmasks = false;
+  uint16_t pads[retro8::PLAYER_COUNT] = {};
+
+  bool pressed(unsigned port, unsigned id) const
+  {
+    if (port >= retro8::PLAYER_COUNT || id >= 16) return false;
+    if (bitmasks) return (pads[port] & (1u << id)) != 0;
+    return inputState(port, RETRO_DEVICE_JOYPAD, 0, id) != 0;
+  }
   bool buttonStates[retro8::PLAYER_COUNT][retro8::BUTTON_COUNT] = {};
   bool isRGB32;
   bool canRepeat = false;
@@ -389,7 +477,7 @@ namespace mouse
 
     announce();
 
-    const auto pad = [](unsigned id) { return env.inputState(0, RETRO_DEVICE_JOYPAD, 0, id) != 0; };
+    const auto pad = [](unsigned id) { return env.pressed(0, id); };
 
     float vx = 0.0f, vy = 0.0f;
     float ax = 0.0f, ay = 0.0f;
@@ -595,7 +683,7 @@ namespace keyboard
     }
 
     std::array<bool, 256> held = {};
-    const auto pad = [](unsigned id) { return env.inputState(0, RETRO_DEVICE_JOYPAD, 0, id) != 0; };
+    const auto pad = [](unsigned id) { return env.pressed(0, id); };
     if (!mouse::holding())
     {
       static const unsigned ids[] = {
@@ -713,10 +801,28 @@ template<typename pixel_t> static void show(const pixel_t* picture)
   env.video(picture, r8::gfx::SCREEN_WIDTH, r8::gfx::SCREEN_HEIGHT, r8::gfx::SCREEN_WIDTH * sizeof(pixel_t));
 }
 
+static void deliverAudio(const int16_t* samples)
+{
+  if (env.audioBatch)
+  {
+    size_t remaining = SAMPLES_PER_FRAME;
+    while (remaining)
+    {
+      const size_t used = env.audioBatch(samples, remaining);
+      if (!used || used >= remaining) break;
+      samples += 2 * used;
+      remaining -= used;
+    }
+  }
+  else if (env.audio)
+    for (size_t i = 0; i < SAMPLES_PER_FRAME; ++i)
+      env.audio(samples[2 * i], samples[2 * i + 1]);
+}
+
 static void playSilence()
 {
   std::memset(audioBuffer, 0, sizeof(audioBuffer[0]) * 2 * SAMPLES_PER_FRAME);
-  env.audioBatch(audioBuffer, SAMPLES_PER_FRAME);
+  deliverAudio(audioBuffer);
 }
 
 static void playSound(float from, float to)
@@ -730,7 +836,7 @@ static void playSound(float from, float to)
       mono[i] = int16_t(mono[i] * (from + (to - from) * i / SAMPLES_PER_FRAME));
   for (int i = 0; i < SAMPLES_PER_FRAME; ++i)
     stereo[2 * i] = stereo[2 * i + 1] = mono[i];
-  env.audioBatch(stereo, SAMPLES_PER_FRAME);
+  deliverAudio(stereo);
 #else
   playSilence();
 #endif
@@ -753,7 +859,7 @@ namespace pause
   {
     uint16_t down = 0;
     for (unsigned i = 0; i < 7; ++i)
-      if (env.inputState(0, RETRO_DEVICE_JOYPAD, 0, MAPPING[i]))
+      if (env.pressed(0, MAPPING[i]))
         down |= uint16_t(1 << i);
     return down;
   }
@@ -868,11 +974,11 @@ extern "C"
   bool retro_serialize(void *data, size_t size)
   {
     std::string state;
-    if (!machine || !machine->saveState(state))
+    if (!machine || !data || size < sizeof(uint32_t) || !machine->saveState(state) || state.size() > UINT32_MAX)
       return false;
 
     const uint32_t length = uint32_t(state.size());
-    if (size < sizeof(length) + state.size())
+    if (size - sizeof(length) < state.size())
       return false;
 
     std::memcpy(data, &length, sizeof(length));
@@ -884,7 +990,7 @@ extern "C"
   bool retro_unserialize(const void *data, size_t size)
   {
     uint32_t length = 0;
-    if (!machine || size < sizeof(length))
+    if (!machine || !data || size < sizeof(length))
       return false;
 
     std::memcpy(&length, data, sizeof(length));
@@ -919,6 +1025,7 @@ extern "C"
 
     bool repeats = false;
     env.canRepeat = env.retro_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &repeats) && repeats;
+    env.bitmasks = env.retro_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, nullptr);
     env.frameCounter = 0;
 
 #ifdef USE_RGB565
@@ -953,7 +1060,11 @@ extern "C"
 
   void retro_run()
   {
+    if (!machine || !env.inputPoll || !env.inputState || !env.video || !audioBuffer) return;
     env.inputPoll();
+    if (env.bitmasks)
+      for (unsigned port = 0; port < r8::PLAYER_COUNT; ++port)
+        env.pads[port] = uint16_t(env.inputState(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK));
 
     bool updated = false;
     if (env.retro_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
@@ -1011,7 +1122,7 @@ extern "C"
       for (unsigned button = 0; button < retro8::BUTTON_COUNT; ++button)
       {
         /* while the hold button turns the d-pad into the cursor, the d-pad and O and X stop reaching the cart */
-        bool pressed = env.inputState(player, RETRO_DEVICE_JOYPAD, 0, pause::MAPPING[button]) &&
+        bool pressed = env.pressed(player, pause::MAPPING[button]) &&
           !(player == 0 && (mouse::holding() || (pause::waiting >> button & 1)));
         if (player == 0 && mouse::pressesButton(button))
           pressed = true;

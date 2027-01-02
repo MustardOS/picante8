@@ -569,6 +569,7 @@ void APU::oscillator(Voice& voice, Waveform waveform, const float* frequency, bo
   if (!detune)
     return;
 
+  if (!count) return;
   double at[BLOCK];
   float extra[BLOCK];
   const float ratio = detuneRatio(waveform, detune);
@@ -1032,7 +1033,14 @@ void APU::renderSounds(int16_t* dest, size_t totalSamples)
     if (silence < LOWPASS_TAPS + BLOCK)
       lowpass(mix, count);
     else
+    {
+      // All channels have settled and the filter tail has drained.
       silence = LOWPASS_TAPS + BLOCK;
+      std::fill_n(dest, count, int16_t(0));
+      dest += count;
+      totalSamples -= count;
+      continue;
+    }
 
     for (size_t s = 0; s < count; ++s)
     {
@@ -1153,6 +1161,7 @@ void APU::saveState(std::string& out)
 {
   mutex.lock();
   out.clear();
+  out.reserve(sizeof(SOUND_STATE_TAG) + stateSize<Channel>());
   putRaw(out, SOUND_STATE_TAG);
   putRaw(out, sfxChannels);
   putRaw(out, musicChannels);
@@ -1194,10 +1203,11 @@ namespace
   }
 }
 
-bool APU::loadState(const std::string& in)
+bool APU::loadState(const char* data, size_t size)
 {
-  const char* at = in.data();
-  const char* end = at + in.size();
+  if (!data) return false;
+  const char* at = data;
+  const char* end = at + size;
 
   uint32_t tag = 0;
   const bool tagged = getRaw(at, end, tag) && tag == SOUND_STATE_TAG;
@@ -1210,10 +1220,10 @@ bool APU::loadState(const std::string& in)
   {
     ok = readState(at, end, *current) && plausible(*current);
   }
-  else if (in.size() == stateSize<LegacyChannel>())
+  else if (size == stateSize<LegacyChannel>())
   {
     legacy.reset(new SoundState<LegacyChannel>());
-    ok = readState(in.data(), end, *legacy) && plausible(*legacy);
+    ok = readState(data, end, *legacy) && plausible(*legacy);
   }
 
   if (ok && legacy) copyState(*legacy, *current, fromLegacy);

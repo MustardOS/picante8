@@ -254,7 +254,8 @@ namespace retro8
 
       /* the channels, music position and filters, for save states */
       void saveState(std::string& out);
-      bool loadState(const std::string& in);
+      bool loadState(const char* data, size_t size);
+      bool loadState(const std::string& in) { return loadState(in.data(), in.size()); }
 
       int channelSound(int channel) const;
       int channelNote(int channel) const;

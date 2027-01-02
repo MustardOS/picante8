@@ -21,4 +21,5 @@ SRC_CORE_C  := $(foreach dir,$(SRC_FOLDERS_C), $(wildcard $(dir)/*.c))
 
 SOURCES_CXX	:= $(SRC_CORE_CXX)	
 
-SOURCES_C	:= $(SRC_CORE_C)	
+# Omit unused OS and debug libraries. Eris still needs I/O and loader symbols.
+SOURCES_C := $(filter-out %/loslib.c %/ldblib.c,$(SRC_CORE_C))	
